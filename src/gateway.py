@@ -18,6 +18,7 @@ from enum import Enum, auto
 from typing import Optional
 
 import pjsua2 as pj  # type: ignore[import-not-found]
+from pyrogram.errors import PeerIdInvalid, UserIdInvalid
 
 from .audio_bridge import JitterBuffer
 from .config import Config
@@ -142,7 +143,9 @@ class Gateway:
             await self._teardown()
             return
         try:
-            uid, input_user = await self._tg_sig.resolve_target(target)
+            uid, input_user = await self._tg_sig.resolve_target(
+                target, keep_temp_contact=True
+            )
         except Exception as e:  # noqa: BLE001
             log.warning("cannot resolve TG target %r: %s", target, e)
             await self._teardown()
@@ -171,9 +174,22 @@ class Gateway:
             protocol = self._cfg.telegram.call_protocol
 
             # 3. phone.requestCall (video flag set when an MJPEG source is configured).
-            await self._tg_sig.request_call(
-                input_user, g_a_hash, protocol, video=self._tg_media.video_enabled
-            )
+            try:
+                await self._tg_sig.request_call(
+                    input_user, g_a_hash, protocol, video=self._tg_media.video_enabled
+                )
+            except (UserIdInvalid, PeerIdInvalid) as e:
+                log.warning(
+                    "phone.requestCall rejected peer %s (%s); refreshing peer and retrying once",
+                    uid, e,
+                )
+                self._tg_sig.invalidate_peer(uid)
+                _, input_user = await self._tg_sig.resolve_target(
+                    target, keep_temp_contact=True, force_import=True
+                )
+                await self._tg_sig.request_call(
+                    input_user, g_a_hash, protocol, video=self._tg_media.video_enabled
+                )
             async with self._lock:
                 self._state = State.TG_CONFIRMING
             g_b = await self._tg_sig.wait_accepted(ANSWER_TIMEOUT_S)
@@ -194,6 +210,7 @@ class Gateway:
             return
         except Exception as e:  # noqa: BLE001
             log.exception("tg call setup failed; tearing down: %s", e)
+            self._tg_sig.invalidate_peer(uid)
             await self._teardown()
             return
 
@@ -418,6 +435,7 @@ class Gateway:
             await self._tg_media.stop()
             self._tg_media = None
         await self._tg_sig.discard_call()
+        await self._tg_sig.cleanup_temp_contact(self._active_uid)
         if self._playback:
             self._playback.clear()
             self._playback = None

@@ -92,6 +92,7 @@ class TelegramSignaling:
         self._sig_out_logged = False
         self._sig_in_logged = False
         self._peer_cache: dict[str, types.InputUser] = {}
+        self._temp_contacts: dict[int, types.InputUser] = {}
 
     async def start(self) -> None:
         await self._client.start()
@@ -144,17 +145,53 @@ class TelegramSignaling:
             raise RuntimeError(f"unexpected DhConfig response: {type(dh).__name__}")
         return dh.g, dh.p, dh.random
 
-    async def resolve_target(self, target) -> tuple[int, "types.InputUser"]:
+    def invalidate_peer(self, user_id: int) -> None:
+        """Drop cached InputUser entries for user_id so the next call re-resolves."""
+        stale = [k for k, iu in self._peer_cache.items() if iu.user_id == user_id]
+        for k in stale:
+            self._peer_cache.pop(k, None)
+
+    async def cleanup_temp_contact(self, user_id: Optional[int]) -> None:
+        """Remove a temporary imported contact once the call ends so future
+        inbound calls keep the peer's real X-TG-FirstName/LastName."""
+        if user_id is None:
+            return
+        iu = self._temp_contacts.pop(user_id, None)
+        if iu is None:
+            return
+        log.info("removing temporary %r contact for user %s", _IMPORT_NAME, user_id)
+        await self._drop_contact(iu)
+        self.invalidate_peer(user_id)
+
+    async def _fetch_peers(self, users) -> None:
+        if not users:
+            return
+        try:
+            await self._client.fetch_peers(users)
+        except Exception as e:  # noqa: BLE001
+            log.debug("fetch_peers failed: %s", e)
+
+    async def resolve_target(
+        self,
+        target,
+        *,
+        keep_temp_contact: bool = False,
+        force_import: bool = False,
+    ) -> tuple[int, "types.InputUser"]:
         """Resolve a call target to (user_id, InputUser). Accepts an int TG user
         id, a '+<digits>' phone number (looked up / imported as a contact), or a
         '@username'. Results are cached for the session."""
         key = str(target).strip()
-        if key in self._peer_cache:
+        if not force_import and key in self._peer_cache:
             iu = self._peer_cache[key]
             return iu.user_id, iu
 
         if isinstance(target, str) and re.fullmatch(r"\+\d{5,15}", key):
-            iu = await self._resolve_phone(key)
+            iu = await self._resolve_phone(
+                key,
+                keep_temp_contact=keep_temp_contact,
+                force_import=force_import,
+            )
         else:
             peer = await self._client.resolve_peer(target)  # int id or @username
             if not isinstance(peer, types.InputPeerUser):
@@ -170,37 +207,49 @@ class TelegramSignaling:
         except Exception as e:  # noqa: BLE001
             log.debug("deleteContacts failed: %s", e)
 
-    async def _resolve_phone(self, phone: str) -> "types.InputUser":
+    async def _resolve_phone(
+        self,
+        phone: str,
+        *,
+        keep_temp_contact: bool = False,
+        force_import: bool = False,
+    ) -> "types.InputUser":
         """Find the Telegram user behind an E.164 number without leaving the
         gateway account's contact list changed."""
         digits = phone.lstrip("+")
 
         # 1. Already a contact? Use it as is: importing would rename it and the
-        #    cleanup below would delete it. Only our own leftovers get removed.
+        #    cleanup below would delete it. Only our own leftovers get removed
+        #    (deferred until teardown when placing an outbound call).
         contacts = await self._client.invoke(functions.contacts.GetContacts(hash=0))
         for u in getattr(contacts, "users", []):
-            if isinstance(u, types.User) and u.phone == digits:
+            if isinstance(u, types.User) and (u.phone or "").lstrip("+") == digits:
                 iu = types.InputUser(user_id=u.id, access_hash=u.access_hash)
                 if _is_import_leftover(u):
-                    log.info("removing leftover %r contact for %s", _IMPORT_NAME, phone)
-                    await self._drop_contact(iu)
+                    if keep_temp_contact:
+                        self._temp_contacts[u.id] = iu
+                    else:
+                        log.info("removing leftover %r contact for %s", _IMPORT_NAME, phone)
+                        await self._drop_contact(iu)
                 log.info("resolved %s → user %s (existing contact)", phone, u.id)
                 return iu
 
         # 2. contacts.resolvePhone: a read-only lookup, touches no contacts.
-        try:
-            resolved = await self._client.invoke(
-                functions.contacts.ResolvePhone(phone=digits))
-            for u in resolved.users:
-                if isinstance(u, types.User) and u.access_hash is not None:
-                    log.info("resolved %s → user %s (resolvePhone)", phone, u.id)
-                    return types.InputUser(user_id=u.id, access_hash=u.access_hash)
-        except Exception as e:  # noqa: BLE001
-            log.debug("resolvePhone %s failed (%s); trying contact import", phone, e)
+        if not force_import:
+            try:
+                resolved = await self._client.invoke(
+                    functions.contacts.ResolvePhone(phone=digits))
+                await self._fetch_peers(getattr(resolved, "users", []))
+                for u in resolved.users:
+                    if isinstance(u, types.User) and u.access_hash is not None:
+                        log.info("resolved %s → user %s (resolvePhone)", phone, u.id)
+                        return types.InputUser(user_id=u.id, access_hash=u.access_hash)
+            except Exception as e:  # noqa: BLE001
+                log.debug("resolvePhone %s failed (%s); trying contact import", phone, e)
 
-        # 3. Import the number to discover the user, then delete the temporary
-        #    contact: while it sits in our list, Telegram substitutes the import
-        #    name into User objects, poisoning X-TG-FirstName/LastName.
+        # 3. Import the number to discover the user. When placing an outbound call
+        #    (keep_temp_contact=True), defer DeleteContacts until teardown so
+        #    phone.RequestCall does not fail with 400 USER_ID_INVALID on new peers.
         imported = await self._client.invoke(
             functions.contacts.ImportContacts(
                 contacts=[types.InputPhoneContact(
@@ -209,10 +258,16 @@ class TelegramSignaling:
                 )]
             )
         )
+        await self._fetch_peers(getattr(imported, "users", []))
         for u in imported.users:
             iu = types.InputUser(user_id=u.id, access_hash=u.access_hash)
-            await self._drop_contact(iu)
-            log.info("resolved %s → user %s (temporary contact import)", phone, u.id)
+            if keep_temp_contact:
+                self._temp_contacts[u.id] = iu
+                log.info("resolved %s → user %s (temporary contact import; deferred cleanup)",
+                         phone, u.id)
+            else:
+                await self._drop_contact(iu)
+                log.info("resolved %s → user %s (temporary contact import)", phone, u.id)
             return iu
         raise RuntimeError(f"phone {phone} is not a Telegram user")
 
@@ -395,6 +450,7 @@ class TelegramSignaling:
                 log.info("removing leftover %r contact for user %s", _IMPORT_NAME, caller.id)
                 iu = types.InputUser(user_id=caller.id, access_hash=caller.access_hash)
                 await self._drop_contact(iu)
+                self.invalidate_peer(caller.id)
                 try:
                     fresh = await self._client.invoke(functions.users.GetUsers(id=[iu]))
                     caller = next((u for u in fresh if isinstance(u, types.User)), caller)

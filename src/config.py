@@ -53,7 +53,7 @@ class BehaviourConfig:
 
 @dataclass(frozen=True)
 class VideoConfig:
-    enabled: bool       # true when a source URL or command is configured
+    enabled: bool       # External source or a negotiated SIP receiver for this call
     source_url: str     # ffmpeg input (MJPEG/RTSP/http stream) for the TG camera
     source_cmd: str     # full shell command override; must write raw yuv420p to stdout
     source_user: str    # optional HTTP/RTSP basic-auth username
@@ -63,6 +63,7 @@ class VideoConfig:
     height: int
     fps: int
     h264: bool          # offer the H264 encoder (set false to dodge a SIMD crash)
+    rtp_port: int | None = None
 
 
 @dataclass(frozen=True)
@@ -133,7 +134,21 @@ def load() -> Config:
     vid_raw = raw.get("video") or {}
     source_url = os.environ.get("VIDEO_SOURCE_URL", "").strip()
     source_cmd = os.environ.get("VIDEO_SOURCE_CMD", "").strip()
+    rtp_port = None
+    source = vid_raw.get("source", "external")
+    if not isinstance(source, str) or source.strip().lower() not in ("external", "sip"):
+        raise ValueError("video.source must be 'sip' or 'external'")
+    if source.strip().lower() == "sip":
+        source_url = source_cmd = ""
+        rtp_port = int(vid_raw.get("rtp_port", 4200))
+        lo, hi = sip.rtp_port_range
+        if not 1024 <= rtp_port <= 65534 or rtp_port % 2 or (rtp_port <= hi and rtp_port + 1 >= lo):
+            raise ValueError("video.rtp_port must be even, unprivileged and separate from SIP audio")
+        width, height = int(vid_raw.get("width", 640)), int(vid_raw.get("height", 480))
+        if min(width, height, int(vid_raw.get("fps", 15))) <= 0 or width % 2 or height % 2:
+            raise ValueError("SIP video requires positive fps and positive even dimensions")
     video = VideoConfig(
+        rtp_port=rtp_port,
         enabled=bool(source_url or source_cmd),
         source_url=source_url,
         source_cmd=source_cmd,

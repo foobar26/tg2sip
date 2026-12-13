@@ -25,8 +25,8 @@ telegram:
   # resolved to its user id at match time and imported as a contact (we can't see
   # a caller's number, so we resolve the configured one instead) — the number
   # must be a Telegram user. Values: a SIP extension (→ sip:<ext>@SIP_DOMAIN) or
-  # a full sip: URI. A configured VIDEO_SOURCE_URL (e.g. a doorbell camera) is
-  # also shown one-way to the caller.
+  # a full sip: URI. External cameras are also shown to the caller in the
+  # default external mode. SIP video mode keeps this direction audio-only.
   inbound_routes: {}
   #  "123456789":      "12"      # TG user id  → SIP extension 12
   #  "+4915112345678": "12"      # TG phone    → SIP extension 12
@@ -45,10 +45,12 @@ behaviour:
   hangup_on_tg_decline: true
   caller_id_in_tg_message: true
 
-# Optional outgoing video. When VIDEO_SOURCE_URL is set in .env, inbound calls
-# become Telegram *video* calls showing that stream (e.g. an MJPEG camera).
-# Audio is still bridged from the SIP caller. These set the encode resolution.
+# Omit source or use external for VIDEO_SOURCE_CMD or VIDEO_SOURCE_URL.
+# In sip mode external sources are ignored. Audio is bridged both ways.
 video:
+  # Uncomment for incoming SIP H.264 instead of external cameras.
+  # source: sip
+  # rtp_port: 4200  # FFmpeg also binds the next UDP port for RTCP
   width: 640
   height: 480
   fps: 15

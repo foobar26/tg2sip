@@ -19,7 +19,7 @@ from typing import Optional
 import pjsua2 as pj  # type: ignore[import-not-found]
 
 from .config import SipConfig, VideoConfig
-from .sip_video import select_video, start_receiver
+from .sip_video import VideoPorts, select_video, start_receiver
 
 log = logging.getLogger(__name__)
 
@@ -137,6 +137,7 @@ class _Account(pj.Account):
                  video: Optional[VideoConfig]):
         super().__init__()
         self._video = video
+        self._video_ports = VideoPorts(video.rtp_port_range) if video and video.rtp_port_range else None
         self._on_incoming = on_incoming
 
     def onRegState(self, prm: pj.OnRegStateParam) -> None:  # noqa: N802 - pjsua2 API
@@ -144,10 +145,11 @@ class _Account(pj.Account):
 
     def onIncomingCall(self, prm: pj.OnIncomingCallParam) -> None:  # noqa: N802
         call = SipCall(self, prm.callId)
-        if self._video and self._video.rtp_port:
+        if self._video_ports and self._video.rtp_port_range:
             call.video_offer = select_video(prm.rdata.wholeMsg)
             if call.video_offer:
                 call.video_config = self._video
+                call.video_ports = self._video_ports
         info = call.getInfo()
         ic = IncomingCall(
             call_id=prm.callId,
@@ -169,6 +171,8 @@ class SipCall(pj.Call):
         super().__init__(acc, call_id)
         self.receiver = None
         self.video_config = None
+        self.video_ports = None
+        self.video_port = None
         self.video_offer = None
         self._on_state: Optional[Callable[[str], None]] = None
         self._on_media: Optional[Callable[[pj.AudioMedia], None]] = None
@@ -177,10 +181,14 @@ class SipCall(pj.Call):
         # PJSUA prepares the initial SDP on its worker before answer(180).
         # Leave disabled sections untouched unless FFmpeg owns both sockets.
         if self.video_offer and self.video_config:
-            port = self.video_config.rtp_port
             try:
+                port = self.video_ports.acquire()
+                if port is None:
+                    log.warning("No free SIP video port pair, continuing with audio")
+                    return
+                self.video_port = port
                 answer = self.video_offer.answer(prm.sdp.wholeSdp, port)
-                self.receiver = start_receiver(self.video_offer, self.video_config)
+                self.receiver = start_receiver(self.video_offer, self.video_config, port)
                 if self.receiver:
                     prm.sdp.wholeSdp = answer
                     log.info("SIP video recvonly port=%s", port)
@@ -188,6 +196,8 @@ class SipCall(pj.Call):
                 log.warning("SIP video declined: %s", exc)
             finally:
                 self.video_offer = None
+                if self.receiver is None:
+                    self.close_receiver()
 
     def close_receiver(self) -> None:
         # A declined or cancelled call may never transfer ownership.
@@ -195,6 +205,10 @@ class SipCall(pj.Call):
         if proc is not None:
             proc.kill()
             proc.wait()
+        # The SIP call owns the pair even after TelegramMedia takes the decoder.
+        port, self.video_port = self.video_port, None
+        if port is not None:
+            self.video_ports.release(port)
 
     def set_callbacks(
         self,
@@ -307,10 +321,6 @@ class SipAgent:
         # forwarded through NAT. PJSIP takes a base port plus portRange (the max
         # offset from it); RTP uses even ports, RTCP the odd port after each.
         rtp_start, rtp_end = self._cfg.rtp_port_range
-        if not (0 < rtp_start < rtp_end <= 65535) or rtp_start % 2:
-            raise ValueError(
-                f"invalid sip.rtp_port_range {list(self._cfg.rtp_port_range)!r}: "
-                "need [start, end] with an even start and start < end <= 65535")
         acc_cfg.mediaConfig.transportConfig.port = rtp_start
         acc_cfg.mediaConfig.transportConfig.portRange = rtp_end - rtp_start
         cred = pj.AuthCredInfo("digest", "*", self._cfg.username, 0, self._cfg.password)

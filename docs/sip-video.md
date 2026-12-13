@@ -9,13 +9,17 @@ After [setting up the gateway](../README.md#setup), edit the existing `video` bl
 ```yaml
 video:
   source: sip
-  rtp_port: 4200
+  rtp_port_range: [4200, 4299]
   width: 640
   height: 480
   fps: 15
 ```
 
-Use a positive frame rate and positive even dimensions. Choose an even UDP port from 1024 through 65534. Reserve the next port for RTCP. Neither port may overlap `sip.rtp_port_range`. FFmpeg listens on IPv4 wildcard sockets. Limit both UDP ports to trusted media sources, especially with Docker host networking. The SIP signaling bind address does not restrict these sockets.
+Use a positive frame rate and positive even dimensions. Like `sip.rtp_port_range`, the video range has an even start and an inclusive upper limit. Keep it separate from audio and within UDP ports 1024–65535. Only complete pairs are used. The default provides 50 pairs, from 4200/4201 through 4298/4299. Replace the former `video.rtp_port` setting with `video.rtp_port_range`.
+
+Each video call gets the next available pair. The SIP answer advertises the even RTP port and RTCP uses the following port. The gateway skips occupied pairs, waits at least 30 seconds after release before reuse and checks for residual traffic. If no pair is available during setup, the call continues with audio.
+
+FFmpeg listens on IPv4 wildcard sockets. Allow the full video range only from trusted media sources, especially with Docker host networking. The SIP signaling bind address does not restrict these sockets. Port rotation reduces cross-call interference but cannot authenticate a sender or exclude traffic that resumes after a port has been reused.
 
 The receiver supports an initial IPv4 RTP/AVP offer with H.264/90000, dynamic payload 96–127 and packetization mode 0 or 1. The lab exercised both modes. Encrypted media, IPv6 video, mid-call video upgrades and NAT traversal are outside this baseline.
 
@@ -40,4 +44,4 @@ After five seconds without a decoded frame, the gateway logs a warning once. It 
 2. Call from a trusted SIP endpoint with H.264 and PCMA. Answer in Telegram and check moving video and speech in both directions.
 3. Hang up, repeat with audio only, then make another video call to check port reuse.
 
-If a compatible offer produces a voice call, check that both UDP ports are free and the container can inspect FFmpeg sockets through Linux `/proc`. If Telegram receives no frames, verify the advertised IPv4 address and the media path from the SIP sender. Restrict the ports to trusted sources throughout the call.
+If a compatible offer produces a voice call, check that a UDP pair is available and the container can inspect FFmpeg sockets through Linux `/proc`. If Telegram receives no frames, verify the advertised IPv4 address and port and the media path from the SIP sender.

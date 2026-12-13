@@ -6,13 +6,60 @@ from ipaddress import IPv4Address
 import logging
 from pathlib import Path
 import re
+import select
+import socket
 import subprocess
+import threading
 import time
 from typing import Optional
 
 from .config import VideoConfig
 
 log = logging.getLogger(__name__)
+
+
+class VideoPorts:
+    """Round-robin RTP/RTCP pairs for one SIP account, shared by its calls."""
+
+    def __init__(self, bounds: tuple[int, int]):
+        self._ports = range(*bounds, 2)  # Leave room for RTCP at port + 1.
+        self._next = 0
+        self._available_at: dict[int, float] = {}
+        self._lock = threading.Lock()
+
+    def acquire(self) -> Optional[int]:
+        # SDP creation runs on a PJSIP worker. Bound the total probe time.
+        deadline = time.monotonic() + 0.5
+        with self._lock:
+            for _ in self._ports:
+                now = time.monotonic()
+                if now >= deadline:
+                    break
+                port = self._ports[self._next]
+                self._next = (self._next + 1) % len(self._ports)
+                if self._available_at.get(port, 0) > now:
+                    continue
+                try:
+                    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as rtp, \
+                            socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as rtcp:
+                        rtp.bind(("", port))
+                        rtcp.bind(("", port + 1))
+                        if port in self._available_at:
+                            # A previous sender may still be streaming after BYE.
+                            poll = select.poll()
+                            poll.register(rtp, select.POLLIN)
+                            poll.register(rtcp, select.POLLIN)
+                            if poll.poll(120):
+                                continue
+                except OSError:
+                    continue
+                self._available_at[port] = float("inf")
+                return port
+        return None
+
+    def release(self, port: int) -> None:
+        with self._lock:
+            self._available_at[port] = time.monotonic() + 30
 
 
 def _direction(lines: list[str]) -> Optional[str]:
@@ -135,11 +182,8 @@ def _owns_ports(pid: int, port: int) -> bool:
     return {port, port + 1} <= bound
 
 
-def start_receiver(offer: VideoOffer, video: VideoConfig) -> Optional[subprocess.Popen]:
+def start_receiver(offer: VideoOffer, video: VideoConfig, port: int) -> Optional[subprocess.Popen]:
     """Bounded startup on the PJSIP worker before publishing the local SDP."""
-    port = video.rtp_port
-    if port is None:
-        return None
     w, h, fps = video.width, video.height, video.fps
     args = ["ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "pipe,udp,rtp",
             # Avoid frame-thread buffering at the start of short intercom calls.

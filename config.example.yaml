@@ -50,7 +50,7 @@ behaviour:
 # Audio is still bridged from the SIP caller. These set the encode resolution.
 video:
   # source: sip     # Use incoming SIP H.264 instead of external cameras
-  # rtp_port: 4200  # SIP video only. The next UDP port is used for RTCP.
+  # rtp_port_range: [4200, 4299]  # SIP video RTP/RTCP, separate from audio
   width: 640
   height: 480
   fps: 15

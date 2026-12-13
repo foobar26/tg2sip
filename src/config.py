@@ -63,7 +63,7 @@ class VideoConfig:
     height: int
     fps: int
     h264: bool          # offer the H264 encoder (set false to dodge a SIMD crash)
-    rtp_port: int | None = None
+    rtp_port_range: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -74,6 +74,15 @@ class Config:
     behaviour: BehaviourConfig
     video: VideoConfig
     log_level: str
+
+
+def _rtp_port_range(value, section: str) -> tuple[int, int]:
+    if (not isinstance(value, (list, tuple)) or len(value) != 2
+            or not all(type(port) is int for port in value)
+            or not 0 < value[0] < value[1] <= 65535 or value[0] % 2):
+        raise ValueError(f"invalid {section}.rtp_port_range {value!r}: "
+                         "need [start, end] with an even start and start < end <= 65535")
+    return value[0], value[1]
 
 
 def load() -> Config:
@@ -97,7 +106,7 @@ def load() -> Config:
         bind_address=os.environ.get("SIP_BIND_ADDRESS", "127.0.0.1"),
         transport=sip_raw["transport"],
         local_port=int(sip_raw["local_port"]),
-        rtp_port_range=tuple(sip_raw["rtp_port_range"]),  # type: ignore[arg-type]
+        rtp_port_range=_rtp_port_range(sip_raw["rtp_port_range"], "sip"),
         codec_priorities=dict(sip_raw["codec_priorities"]),
     )
 
@@ -134,21 +143,24 @@ def load() -> Config:
     vid_raw = raw.get("video") or {}
     source_url = os.environ.get("VIDEO_SOURCE_URL", "").strip()
     source_cmd = os.environ.get("VIDEO_SOURCE_CMD", "").strip()
-    rtp_port = None
+    video_ports = None
     source = vid_raw.get("source", "external")
     if not isinstance(source, str) or source.strip().lower() not in ("external", "sip"):
         raise ValueError("video.source must be 'sip' or 'external'")
     if source.strip().lower() == "sip":
         source_url = source_cmd = ""
-        rtp_port = int(vid_raw.get("rtp_port", 4200))
+        if "rtp_port" in vid_raw:
+            raise ValueError("Replace video.rtp_port with video.rtp_port_range: [start, end]")
+        video_ports = _rtp_port_range(vid_raw.get("rtp_port_range", [4200, 4299]), "video")
+        start, end = video_ports
         lo, hi = sip.rtp_port_range
-        if not 1024 <= rtp_port <= 65534 or rtp_port % 2 or (rtp_port <= hi and rtp_port + 1 >= lo):
-            raise ValueError("video.rtp_port must be even, unprivileged and separate from SIP audio")
+        if start < 1024 or (start <= hi and end >= lo):
+            raise ValueError("video.rtp_port_range must be unprivileged and separate from SIP audio")
         width, height = int(vid_raw.get("width", 640)), int(vid_raw.get("height", 480))
         if min(width, height, int(vid_raw.get("fps", 15))) <= 0 or width % 2 or height % 2:
             raise ValueError("SIP video requires positive fps and positive even dimensions")
     video = VideoConfig(
-        rtp_port=rtp_port,
+        rtp_port_range=video_ports,
         enabled=bool(source_url or source_cmd),
         source_url=source_url,
         source_cmd=source_cmd,

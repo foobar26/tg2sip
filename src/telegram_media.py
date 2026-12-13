@@ -409,7 +409,7 @@ class TelegramMedia:
         last_ms = 0
         sent = 0
         while True:
-            if self._video.rtp_port:
+            if self._video.rtp_port_range:
                 try:
                     async with asyncio.timeout(5):
                         frame = await self._video_queue.get()
@@ -465,7 +465,7 @@ class TelegramMedia:
             # Force ffmpeg down and reap it off-thread (don't block the loop). A
             # stuck ffmpeg that ignores SIGTERM would keep the camera's RTSP
             # session open, so the next call's ffmpeg can't connect (exit 187).
-            if self._video and self._video.rtp_port:
+            if self._video and self._video.rtp_port_range:
                 # A live RTP input may block indefinitely waiting for its next packet.
                 proc.kill()
                 await asyncio.to_thread(proc.wait)

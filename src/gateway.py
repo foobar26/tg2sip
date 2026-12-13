@@ -173,7 +173,7 @@ class Gateway:
                 return
             self._playback = JitterBuffer(_playback_cap_bytes(self._cfg.bridge))
             video = self._cfg.video
-            if video.rtp_port:
+            if video.rtp_port_range:
                 video = replace(video, enabled=call.receiver is not None
                                 and call.receiver.poll() is None)
             self._tg_media = TelegramMedia(

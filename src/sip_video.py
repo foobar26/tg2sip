@@ -13,7 +13,7 @@ import threading
 import time
 from typing import Optional
 
-from .config import VideoConfig
+from .config import SIP_VIDEO_TIMEOUT_S, VideoConfig
 
 log = logging.getLogger(__name__)
 
@@ -186,6 +186,7 @@ def start_receiver(offer: VideoOffer, video: VideoConfig, port: int) -> Optional
     """Bounded startup on the PJSIP worker before publishing the local SDP."""
     w, h, fps = video.width, video.height, video.fps
     args = ["ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "pipe,udp,rtp",
+            "-listen_timeout", str(int(SIP_VIDEO_TIMEOUT_S)),
             # Avoid frame-thread buffering at the start of short intercom calls.
             # Keep probe packets for decoding, but avoid pacing an initial backlog.
             "-f", "sdp", "-threads", "1", "-analyzeduration", "1", "-probesize", "32768", "-i", "pipe:0",

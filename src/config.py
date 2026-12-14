@@ -7,6 +7,11 @@ from pathlib import Path
 import yaml
 from dotenv import load_dotenv
 
+# Telegram callee has this long to pick up before we give up on the call.
+ANSWER_TIMEOUT_S = 60.0
+# The SIP video receiver starts before we begin waiting for Telegram to answer.
+SIP_VIDEO_TIMEOUT_S = ANSWER_TIMEOUT_S + 10
+
 
 @dataclass(frozen=True)
 class SipConfig:

@@ -22,7 +22,7 @@ from typing import Optional
 import pjsua2 as pj  # type: ignore[import-not-found]
 
 from .audio_bridge import JitterBuffer
-from .config import Config
+from .config import ANSWER_TIMEOUT_S, Config
 from .sip_agent import BridgeAudioPort, IncomingCall, SipAgent, SipCall
 from .telegram_media import TelegramMedia
 from .telegram_signaling import (
@@ -31,8 +31,6 @@ from .telegram_signaling import (
 
 log = logging.getLogger(__name__)
 
-# Telegram callee has this long to pick up before we give up on the call.
-ANSWER_TIMEOUT_S = 60.0
 # How long to ring the SIP side (TG→SIP) before giving up.
 SIP_ANSWER_TIMEOUT_S = 45.0
 # ntgcalls connection states that mean the media leg died mid-call.

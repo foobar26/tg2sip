@@ -24,6 +24,10 @@ from .config import TelegramConfig
 log = logging.getLogger(__name__)
 
 
+# Bound teardown when SIP hangs up while Telegram is assigning a call ID.
+_CANCEL_GRACE_S = 5.0
+
+
 class CallDiscardedError(RuntimeError):
     pass
 
@@ -83,6 +87,8 @@ class TelegramSignaling:
         )
         self._call_id: Optional[int] = None
         self._access_hash: Optional[int] = None
+        self._request_done: Optional[asyncio.Event] = None
+        self._late_discards: set[asyncio.Task] = set()
         self._accepted: Optional[asyncio.Future] = None    # -> g_b bytes (outgoing)
         self._established: Optional[asyncio.Future] = None  # -> PhoneCall (incoming)
         self._discarded: Optional[asyncio.Future] = None    # -> reason name
@@ -100,6 +106,11 @@ class TelegramSignaling:
         log.info("telegram signed in as %s (id=%s)", me.username or me.phone_number, me.id)
 
     async def stop(self) -> None:
+        if self._late_discards:
+            _, pending = await asyncio.wait(self._late_discards.copy(), timeout=_CANCEL_GRACE_S)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
         await self._client.stop()
 
     def set_remote_hangup_callback(self, cb) -> None:
@@ -229,18 +240,40 @@ class TelegramSignaling:
         self._sig_out_logged = False
         self._sig_in_logged = False
 
-        result = await self._client.invoke(
-            functions.phone.RequestCall(
-                user_id=input_user,
-                random_id=random.randint(0, 0x7FFFFFFF - 1),
-                g_a_hash=g_a_hash,
-                protocol=_protocol_tl(protocol),
-                video=video,
-            )
+        request = functions.phone.RequestCall(
+            user_id=input_user,
+            random_id=random.randint(0, 0x7FFFFFFF - 1),
+            g_a_hash=g_a_hash,
+            protocol=_protocol_tl(protocol),
+            video=video,
         )
-        self._call_id = result.phone_call.id
-        self._access_hash = result.phone_call.access_hash
+
+        self._request_done = asyncio.Event()
+        pending = asyncio.create_task(self._client.invoke(request))
+        try:
+            result = await asyncio.shield(pending)
+            self._call_id = result.phone_call.id
+            self._access_hash = result.phone_call.access_hash
+        except asyncio.CancelledError:
+            # The peer may already be ringing. Never publish a cancelled
+            # request's ID to the session, even if a later call has started.
+            cleanup = asyncio.create_task(self._discard_pending(pending))
+            self._late_discards.add(cleanup)
+            cleanup.add_done_callback(self._late_discards.discard)
+            await asyncio.wait({cleanup}, timeout=_CANCEL_GRACE_S)
+            raise
+        finally:
+            self._request_done.set()
+            self._request_done = None
         log.info("phone.requestCall sent id=%s", self._call_id)
+
+    async def _discard_pending(self, pending: asyncio.Task) -> None:
+        try:
+            result = await pending
+        except Exception as exc:
+            log.warning("cancelled requestCall has no result: %s", type(exc).__name__)
+            return
+        await self._discard_by_id(result.phone_call.id, result.phone_call.access_hash)
 
     async def wait_accepted(self, timeout: float) -> bytes:
         """Block until the callee accepts (returns g_b) or the call is discarded."""
@@ -360,6 +393,9 @@ class TelegramSignaling:
         self._call_id = None
         self._access_hash = None
         self._accepted = self._established = self._discarded = None
+        await self._discard_by_id(call_id, access_hash)
+
+    async def _discard_by_id(self, call_id: int, access_hash: int) -> None:
         try:
             await self._client.invoke(
                 functions.phone.DiscardCall(
@@ -385,6 +421,10 @@ class TelegramSignaling:
         if not isinstance(update, types.UpdatePhoneCall):
             return
         pc = update.phone_call
+        # An update can beat the RPC result. Match it against the returned
+        # ID before waking a waiter, even if the previous call ended recently.
+        if self._request_done and isinstance(pc, (types.PhoneCallAccepted, types.PhoneCallDiscarded)):
+            await self._request_done.wait()
         if isinstance(pc, types.PhoneCallRequested):
             users = _users.values() if hasattr(_users, "values") else (_users or [])
             caller = next((u for u in users if getattr(u, "id", None) == pc.admin_id), None)
@@ -413,7 +453,7 @@ class TelegramSignaling:
             if self._on_incoming_call:
                 await self._on_incoming_call(incoming)
         elif isinstance(pc, types.PhoneCallAccepted):
-            if self._accepted and not self._accepted.done():
+            if pc.id == self._call_id and self._accepted and not self._accepted.done():
                 self._accepted.set_result(pc.g_b)
         elif isinstance(pc, types.PhoneCall):
             # Established: the caller confirmed our acceptCall (incoming/TG→SIP).

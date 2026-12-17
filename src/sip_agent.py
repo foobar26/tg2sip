@@ -18,7 +18,8 @@ from typing import Optional
 
 import pjsua2 as pj  # type: ignore[import-not-found]
 
-from .config import SipConfig
+from .config import SipConfig, VideoConfig
+from .sip_video import VideoPorts, select_video, start_receiver
 
 log = logging.getLogger(__name__)
 
@@ -73,8 +74,16 @@ class BridgeAudioPort(pj.AudioMediaPort):
         self._bpf = bytes_per_frame
         self.rx_frames = 0
         self.tx_frames = 0
+        self._closed = False
+
+    def close(self) -> None:
+        # The native media thread can make a final callback while SWIG releases
+        # the Python instance. An absent flag also means the port is closed.
+        self._closed = True
 
     def onFrameReceived(self, frame: pj.MediaFrame) -> None:  # noqa: N802 - pjsua2 API
+        if getattr(self, "_closed", True):
+            return
         self.rx_frames += 1
         try:
             data = _frame_to_bytes(frame)
@@ -90,6 +99,10 @@ class BridgeAudioPort(pj.AudioMediaPort):
             self._on_capture(data)
 
     def onFrameRequested(self, frame: pj.MediaFrame) -> None:  # noqa: N802 - pjsua2 API
+        if getattr(self, "_closed", True):
+            frame.type = pj.PJMEDIA_FRAME_TYPE_NONE
+            frame.size = 0
+            return
         self.tx_frames += 1
         try:
             n = frame.size or self._bpf  # honor the bridge's requested size
@@ -120,8 +133,11 @@ class _Endpoint(pj.Endpoint):
 
 
 class _Account(pj.Account):
-    def __init__(self, on_incoming: Callable[[IncomingCall, "SipCall"], None]):
+    def __init__(self, on_incoming: Callable[[IncomingCall, "SipCall"], None],
+                 video: Optional[VideoConfig]):
         super().__init__()
+        self._video = video
+        self._video_ports = VideoPorts(video.rtp_port_range) if video and video.rtp_port_range else None
         self._on_incoming = on_incoming
 
     def onRegState(self, prm: pj.OnRegStateParam) -> None:  # noqa: N802 - pjsua2 API
@@ -129,6 +145,11 @@ class _Account(pj.Account):
 
     def onIncomingCall(self, prm: pj.OnIncomingCallParam) -> None:  # noqa: N802
         call = SipCall(self, prm.callId)
+        if self._video_ports and self._video.rtp_port_range:
+            call.video_offer = select_video(prm.rdata.wholeMsg)
+            if call.video_offer:
+                call.video_config = self._video
+                call.video_ports = self._video_ports
         info = call.getInfo()
         ic = IncomingCall(
             call_id=prm.callId,
@@ -148,8 +169,46 @@ class SipCall(pj.Call):
 
     def __init__(self, acc: pj.Account, call_id: int = pj.PJSUA_INVALID_ID):
         super().__init__(acc, call_id)
+        self.receiver = None
+        self.video_config = None
+        self.video_ports = None
+        self.video_port = None
+        self.video_offer = None
         self._on_state: Optional[Callable[[str], None]] = None
         self._on_media: Optional[Callable[[pj.AudioMedia], None]] = None
+
+    def onCallSdpCreated(self, prm: pj.OnCallSdpCreatedParam) -> None:  # noqa: N802
+        # PJSUA prepares the initial SDP on its worker before answer(180).
+        # Leave disabled sections untouched unless FFmpeg owns both sockets.
+        if self.video_offer and self.video_config:
+            try:
+                port = self.video_ports.acquire()
+                if port is None:
+                    log.warning("No free SIP video port pair, continuing with audio")
+                    return
+                self.video_port = port
+                answer = self.video_offer.answer(prm.sdp.wholeSdp, port)
+                self.receiver = start_receiver(self.video_offer, self.video_config, port)
+                if self.receiver:
+                    prm.sdp.wholeSdp = answer
+                    log.info("SIP video recvonly port=%s", port)
+            except ValueError as exc:
+                log.warning("SIP video declined: %s", exc)
+            finally:
+                self.video_offer = None
+                if self.receiver is None:
+                    self.close_receiver()
+
+    def close_receiver(self) -> None:
+        # A declined or cancelled call may never transfer ownership.
+        proc, self.receiver = self.receiver, None
+        if proc is not None:
+            proc.kill()
+            proc.wait()
+        # The SIP call owns the pair even after TelegramMedia takes the decoder.
+        port, self.video_port = self.video_port, None
+        if port is not None:
+            self.video_ports.release(port)
 
     def set_callbacks(
         self,
@@ -162,6 +221,8 @@ class SipCall(pj.Call):
     def onCallState(self, prm: pj.OnCallStateParam) -> None:  # noqa: N802
         info = self.getInfo()
         state = info.stateText
+        if state == "DISCONNECTED":
+            self.close_receiver()
         log.debug("sip call state %s", state)
         if self._on_state:
             self._on_state(state)
@@ -182,11 +243,13 @@ class SipCall(pj.Call):
         self.answer(prm)
 
     def reject(self, code: int = 486) -> None:
+        self.close_receiver()
         prm = pj.CallOpParam(True)
         prm.statusCode = code
         self.hangup(prm)
 
     def end(self) -> None:
+        self.close_receiver()
         if self.isActive():
             prm = pj.CallOpParam(True)
             # Only matters for an incoming call that was never answered (e.g.
@@ -201,7 +264,9 @@ class SipCall(pj.Call):
 class SipAgent:
     """Owns the PJSUA2 endpoint. Single instance per process."""
 
-    def __init__(self, cfg: SipConfig, on_incoming_call: Callable[[IncomingCall, SipCall], None]):
+    def __init__(self, cfg: SipConfig, on_incoming_call: Callable[[IncomingCall, SipCall], None],
+                 video: Optional[VideoConfig] = None):
+        self._video = video
         self._cfg = cfg
         self._on_incoming = on_incoming_call
         self._ep = _Endpoint()
@@ -256,16 +321,12 @@ class SipAgent:
         # forwarded through NAT. PJSIP takes a base port plus portRange (the max
         # offset from it); RTP uses even ports, RTCP the odd port after each.
         rtp_start, rtp_end = self._cfg.rtp_port_range
-        if not (0 < rtp_start < rtp_end <= 65535) or rtp_start % 2:
-            raise ValueError(
-                f"invalid sip.rtp_port_range {list(self._cfg.rtp_port_range)!r}: "
-                "need [start, end] with an even start and start < end <= 65535")
         acc_cfg.mediaConfig.transportConfig.port = rtp_start
         acc_cfg.mediaConfig.transportConfig.portRange = rtp_end - rtp_start
         cred = pj.AuthCredInfo("digest", "*", self._cfg.username, 0, self._cfg.password)
         acc_cfg.sipConfig.authCreds.append(cred)
 
-        self._acc = _Account(self._on_incoming)
+        self._acc = _Account(self._on_incoming, self._video)
         self._acc.create(acc_cfg)
         log.info("registering as %s (RTP/RTCP ports %d-%d)",
                  acc_cfg.idUri, rtp_start, rtp_end)

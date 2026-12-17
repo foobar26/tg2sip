@@ -14,14 +14,16 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from dataclasses import replace
 from enum import Enum, auto
+from functools import partial
 from typing import Optional
 
 import pjsua2 as pj  # type: ignore[import-not-found]
 
 from .audio_bridge import JitterBuffer
-from .config import Config
-from .sip_agent import IncomingCall, SipAgent, SipCall
+from .config import ANSWER_TIMEOUT_S, Config
+from .sip_agent import BridgeAudioPort, IncomingCall, SipAgent, SipCall
 from .telegram_media import TelegramMedia
 from .telegram_signaling import (
     CallDiscardedError, IncomingTgCall, TelegramSignaling,
@@ -29,8 +31,6 @@ from .telegram_signaling import (
 
 log = logging.getLogger(__name__)
 
-# Telegram callee has this long to pick up before we give up on the call.
-ANSWER_TIMEOUT_S = 60.0
 # How long to ring the SIP side (TG→SIP) before giving up.
 SIP_ANSWER_TIMEOUT_S = 45.0
 # ntgcalls connection states that mean the media leg died mid-call.
@@ -58,15 +58,18 @@ class Gateway:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._state = State.IDLE
         self._lock = asyncio.Lock()
+        self._generation = 0  # Reject callbacks queued by a previous call.
 
         self._sip_call: Optional[SipCall] = None
         self._playback: Optional[JitterBuffer] = None
         self._tg_media: Optional[TelegramMedia] = None
-        self._sip_port: Optional[pj.AudioMediaPort] = None
+        self._sip_port: Optional[BridgeAudioPort] = None
+        self._sip_setup: Optional[asyncio.Task] = None
         self._active_uid: Optional[int] = None   # resolved TG user id for the live call
         self._incoming_task: Optional[asyncio.Task] = None  # TG→SIP setup task
 
-        self._sip = SipAgent(cfg.sip, on_incoming_call=self._on_incoming_sip_threadsafe)
+        self._sip = SipAgent(cfg.sip, on_incoming_call=self._on_incoming_sip_threadsafe,
+                             video=cfg.video)
         self._tg_sig = TelegramSignaling(cfg.telegram)
         self._tg_sig.set_remote_hangup_callback(self._on_tg_remote_hangup)
         self._tg_sig.set_signaling_in_callback(self._on_tg_signaling_in)
@@ -107,13 +110,14 @@ class Gateway:
                 call.reject(486)
                 return
 
+            self._generation += 1
             self._sip_call = call
             self._state = State.SIP_RINGING
             log.info("sip→tg bridging starting, caller=%s", ic.caller_id)
 
             call.set_callbacks(
-                on_state=self._on_sip_state,
-                on_media=self._on_sip_media_threadsafe,
+                on_state=partial(self._on_sip_state, self._generation),
+                on_media=partial(self._on_sip_media_threadsafe, self._generation),
             )
             # 180 Ringing immediately; final accept after TG side answers.
             ringing = pj.CallOpParam(True)
@@ -123,7 +127,14 @@ class Gateway:
             except pj.Error as e:
                 log.warning("could not send 180 ringing: %s", e)
 
-        await self._spawn_tg_call(ic.caller_id, ic.destination)
+        # A SIP CANCEL can arrive while Telegram is still ringing. Stop that
+        # waiter before the next call can reuse the gateway and video ports.
+        self._sip_setup = asyncio.current_task()
+        try:
+            await self._spawn_tg_call(ic.caller_id, ic.destination)
+        finally:
+            if self._sip_setup is asyncio.current_task():
+                self._sip_setup = None
 
     def _pick_target(self, destination: str):
         """Choose the TG call target from the dialed SIP destination, else the
@@ -136,6 +147,7 @@ class Gateway:
         return self._cfg.telegram.forward_user_id or None
 
     async def _spawn_tg_call(self, caller_id: str, destination: str = "") -> None:
+        call = self._sip_call
         target = self._pick_target(destination)
         if not target:
             log.warning("no TG target for call (dest=%r, no fallback); rejecting", destination)
@@ -155,13 +167,20 @@ class Gateway:
 
         try:
             # 1. NTgCalls owns the call + DH; create it before requesting.
+            if call is None or self._sip_call is not call:
+                return
             self._playback = JitterBuffer(_playback_cap_bytes(self._cfg.bridge))
+            video = self._cfg.video
+            if video.rtp_port_range:
+                video = replace(video, enabled=call.receiver is not None
+                                and call.receiver.poll() is None)
             self._tg_media = TelegramMedia(
                 self._playback, self._loop,
                 sample_rate=self._cfg.bridge.tg_sample_rate,
-                video=self._cfg.video,
+                video=video, receiver=call.receiver,
             )
-            self._tg_media.set_state_callback(self._on_tg_conn_state_threadsafe)
+            call.receiver = None  # TelegramMedia now owns teardown
+            self._tg_media.set_state_callback(partial(self._on_tg_conn_state_threadsafe, self._generation))
             self._tg_media.set_signaling_sender(self._tg_sig.send_signaling_out)
             await self._tg_media.create_call(uid)
 
@@ -170,7 +189,7 @@ class Gateway:
             g_a_hash = await self._tg_media.init_exchange(uid, g, p, rnd)
             protocol = self._cfg.telegram.call_protocol
 
-            # 3. phone.requestCall (video flag set when an MJPEG source is configured).
+            # 3. phone.requestCall (video flag follows this call's active source).
             await self._tg_sig.request_call(
                 input_user, g_a_hash, protocol, video=self._tg_media.video_enabled
             )
@@ -219,6 +238,7 @@ class Gateway:
                 log.info("rejecting TG call from %s — busy", incoming.caller_id)
                 await self._tg_sig.discard_incoming(incoming, busy=True)
                 return
+            self._generation += 1
             self._state = State.TG_RINGING
         self._incoming_task = asyncio.create_task(self._spawn_sip_call(incoming))
 
@@ -287,7 +307,7 @@ class Gateway:
                 self._playback, self._loop,
                 sample_rate=self._cfg.bridge.tg_sample_rate, video=self._cfg.video,
             )
-            self._tg_media.set_state_callback(self._on_tg_conn_state_threadsafe)
+            self._tg_media.set_state_callback(partial(self._on_tg_conn_state_threadsafe, self._generation))
             self._tg_media.set_signaling_sender(self._tg_sig.send_signaling_out)
             await self._tg_media.create_call(incoming.caller_id)
 
@@ -339,21 +359,25 @@ class Gateway:
         Raises CallDiscardedError if it fails / times out."""
         answered: asyncio.Future = self._loop.create_future()
 
+        generation = self._generation
+
         def on_state(state_text: str) -> None:  # PJSIP thread
             if self._loop:
                 asyncio.run_coroutine_threadsafe(
-                    self._on_outbound_sip_state(state_text, answered), self._loop)
+                    self._on_outbound_sip_state(generation, state_text, answered), self._loop)
 
         self._sip_call = self._sip.make_call(
-            dest_uri, on_state=on_state, on_media=self._on_sip_media_threadsafe,
+            dest_uri, on_state=on_state, on_media=partial(self._on_sip_media_threadsafe, self._generation),
             headers=headers)
         try:
             await asyncio.wait_for(answered, timeout=SIP_ANSWER_TIMEOUT_S)
         except asyncio.TimeoutError:
             raise CallDiscardedError("sip answer timeout")
 
-    async def _on_outbound_sip_state(self, state_text: str,
+    async def _on_outbound_sip_state(self, generation: int, state_text: str,
                                      answered: asyncio.Future) -> None:
+        if generation != self._generation:
+            return
         # On the loop, so it's safe to touch the future.
         if state_text == "CONFIRMED":
             if not answered.done():
@@ -364,12 +388,14 @@ class Gateway:
             else:
                 await self._teardown()  # far end hung up a live call
 
-    def _on_sip_media_threadsafe(self, am: pj.AudioMedia) -> None:
+    def _on_sip_media_threadsafe(self, generation: int, am: pj.AudioMedia) -> None:
         if not self._loop:
             return
-        asyncio.run_coroutine_threadsafe(self._wire_sip_media(am), self._loop)
+        asyncio.run_coroutine_threadsafe(self._wire_sip_media(generation, am), self._loop)
 
-    async def _wire_sip_media(self, am: pj.AudioMedia) -> None:
+    async def _wire_sip_media(self, generation: int, am: pj.AudioMedia) -> None:
+        if generation != self._generation or self._state in (State.TEARDOWN, State.IDLE):
+            return
         if self._sip_port is not None or self._tg_media is None or self._playback is None:
             return
         self._sip_port = self._sip.make_bridge_port(
@@ -382,19 +408,19 @@ class Gateway:
         self._sip_port.startTransmit(am)
         log.info("sip audio wired to ntgcalls bridge @%dHz", self._cfg.bridge.tg_sample_rate)
 
-    def _on_sip_state(self, state_text: str) -> None:
+    def _on_sip_state(self, generation: int, state_text: str) -> None:
         log.debug("sip state: %s", state_text)
         if state_text == "DISCONNECTED":
             if self._loop:
-                asyncio.run_coroutine_threadsafe(self._teardown(), self._loop)
+                asyncio.run_coroutine_threadsafe(self._teardown(generation), self._loop)
 
-    def _on_tg_conn_state_threadsafe(self, state_name: str) -> None:
+    def _on_tg_conn_state_threadsafe(self, generation: int, state_name: str) -> None:
         # Fired on an ntgcalls thread. Only act on terminal failure states.
         if not self._loop:
             return
         if any(tok in state_name.upper() for tok in _FAILED_STATES):
             log.warning("ntgcalls media leg failed (state=%s); tearing down", state_name)
-            asyncio.run_coroutine_threadsafe(self._teardown(), self._loop)
+            asyncio.run_coroutine_threadsafe(self._teardown(generation), self._loop)
 
     async def _on_tg_signaling_in(self, data: bytes) -> None:
         if self._tg_media is not None and self._active_uid is not None:
@@ -407,13 +433,22 @@ class Gateway:
         log.info("tg remote hung up")
         await self._teardown()
 
-    async def _teardown(self) -> None:
+    async def _teardown(self, generation: Optional[int] = None) -> None:
         async with self._lock:
+            if generation is not None and generation != self._generation:
+                return
             if self._state in (State.IDLE, State.TEARDOWN):
                 return
             self._state = State.TEARDOWN
 
         log.info("teardown starting")
+        if self._sip_port is not None:
+            self._sip_port.close()
+        # Neither direction may leave a setup timeout running into the next call.
+        for setup in (self._sip_setup, self._incoming_task):
+            if setup and setup is not asyncio.current_task() and not setup.done():
+                setup.cancel()
+                await asyncio.gather(setup, return_exceptions=True)
         if self._tg_media:
             await self._tg_media.stop()
             self._tg_media = None

@@ -1,6 +1,6 @@
 # tg2sip — Telegram ↔ SIP gateway
 
-Receives inbound SIP calls and bridges them as **native Telegram P2P voice calls** to a configured Telegram user. Runs as a Docker service.
+Receives inbound SIP calls and bridges them as **native Telegram P2P voice or video calls** to a configured Telegram user. Runs as a Docker service.
 
 ## How it works
 
@@ -150,10 +150,14 @@ The outgoing INVITE carries the Telegram caller's identity in custom headers (em
 Notes:
 - **Phone-number keys** work, but indirectly: Telegram never reveals a *caller's* number to us (we only get their user id + username). So a `+<phone>` key is resolved to *its* user id (via a contact import, like the SIP→TG direction) and the incoming call's id is matched against that — the number must belong to a Telegram user. Numeric user-id keys are the most direct (no lookup). Tip: check the log line `incoming TG call from user <id>` to learn a caller's id.
 - The gateway handles **one call at a time** in either direction; a second call (either way) gets a busy decline.
-- Audio bridges both ways. If a video source is configured (`VIDEO_SOURCE_URL`/`VIDEO_SOURCE_CMD`, e.g. a doorbell camera) it is also sent **to the Telegram caller** — one-way video, since the SIP phone has no camera. Any video the caller sends is ignored.
+- Audio bridges both ways. In the default external mode, a configured camera (`VIDEO_SOURCE_URL` or `VIDEO_SOURCE_CMD`) also sends video **to the Telegram caller**. In SIP video mode, calls from Telegram are audio-only.
 - For this to work, the gateway's Telegram account must **accept calls** from these users (Telegram Settings → Privacy → Calls).
 
 ### Video calls (optional)
+
+To forward H.264 video from an incoming SIP call, set `video.source: sip` in `config/config.yaml`. This disables external cameras. See [SIP video setup](docs/sip-video.md).
+
+**External camera (default)**
 
 Set `VIDEO_SOURCE_URL` in `.env` to turn inbound calls into Telegram **video** calls — the configured user sees that stream as the caller's camera, while audio is still bridged from the SIP side. Any ffmpeg-readable input works (MJPEG/HTTP/RTSP/file):
 
@@ -167,7 +171,7 @@ VIDEO_SOURCE_PASS=secret
 Credentials are URL-encoded into the stream URL for ffmpeg (Basic/Digest) and redacted from logs. Encode resolution/fps come from the `video:` block in `config/config.yaml` (defaults 640×480 @ 15 fps). The gateway runs `ffmpeg` itself (a static build with RTSP, baked into the image) to decode the source to raw `yuv420p`, then pushes frames into ntgcalls as **EXTERNAL** camera frames (paced, strictly-increasing timestamps). For RTSP cameras add `VIDEO_INPUT_ARGS=-rtsp_transport tcp`. Leave `VIDEO_SOURCE_URL` blank for audio-only calls.
 
 Notes:
-- **One-way out.** Incoming video *from* the Telegram user is ignored (there's no SIP video leg).
+- **One-way out.** Incoming video *from* the Telegram user is ignored.
 - **Codec/CPU.** Video is encoded in software, with **H264** by default or **VP8** with `NTGCALLS_STRIP_H264=1` (see Status); both cost about the same CPU. Software encoding is CPU-heavy; on an old CPU keep the resolution/fps modest (e.g. 320×240–640×480) and bump only as far as stays smooth.
 - **Why EXTERNAL, not ntgcalls' SHELL source.** ntgcalls' built-in SHELL video reader deadlocks against the EXTERNAL (SIP) audio in its capture A/V-sync, so both legs must be EXTERNAL and we run ffmpeg ourselves.
 

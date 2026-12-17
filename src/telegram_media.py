@@ -61,6 +61,7 @@ class TelegramMedia:
         sample_rate: int = 48000,
         channels: int = 1,
         video=None,
+        receiver=None,
     ):
         self._ntg = ntgcalls.NTgCalls()
         self._playback = playback
@@ -91,7 +92,7 @@ class TelegramMedia:
         self._tx_task: Optional[asyncio.Task] = None
         # Outgoing video: we run ffmpeg ourselves and push EXTERNAL frames (the
         # SHELL source deadlocks against EXTERNAL audio in ntgcalls' A/V sync).
-        self._video_proc: Optional[subprocess.Popen] = None
+        self._video_proc: Optional[subprocess.Popen] = receiver
         self._video_thread: Optional[threading.Thread] = None
         self._video_queue: asyncio.Queue = asyncio.Queue(maxsize=4)
         self._video_task: Optional[asyncio.Task] = None
@@ -346,14 +347,13 @@ class TelegramMedia:
     def start_video_feeder(self) -> None:
         """Spawn ffmpeg and push its raw frames to ntgcalls as EXTERNAL camera
         frames. Call once connected."""
-        if not self.video_enabled or self._video_proc is not None:
+        if not self.video_enabled or self._video_task is not None:
             return
         try:
-            self._video_proc = subprocess.Popen(
-                self._ffmpeg_args(),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-            )
+            if self._video_proc is None:
+                self._video_proc = subprocess.Popen(
+                    self._ffmpeg_args(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                )
         except Exception as e:  # noqa: BLE001
             log.warning("could not start video ffmpeg: %s", e)
             return
@@ -376,7 +376,9 @@ class TelegramMedia:
                 while len(buf) < frame_size:
                     chunk = stdout.read(frame_size - len(buf))
                     if not chunk:
-                        rc = self._video_proc.poll() if self._video_proc else None
+                        if self._video_proc is None:
+                            return  # normal teardown
+                        rc = self._video_proc.poll()
                         log.warning("video: ffmpeg output ended after %d frames (exit=%s)",
                                     read, rc)
                         return  # ffmpeg exited / EOF
@@ -407,7 +409,16 @@ class TelegramMedia:
         last_ms = 0
         sent = 0
         while True:
-            frame = await self._video_queue.get()
+            if self._video.rtp_port_range:
+                try:
+                    async with asyncio.timeout(5):
+                        frame = await self._video_queue.get()
+                except TimeoutError:
+                    log.warning("SIP video: no decoded frames for five seconds")
+                    frame = await self._video_queue.get()
+                    log.info("SIP video: decoded frames resumed")
+            else:
+                frame = await self._video_queue.get()
             if frame is None or self._user_id is None:
                 if frame is None:
                     break
@@ -454,7 +465,12 @@ class TelegramMedia:
             # Force ffmpeg down and reap it off-thread (don't block the loop). A
             # stuck ffmpeg that ignores SIGTERM would keep the camera's RTSP
             # session open, so the next call's ffmpeg can't connect (exit 187).
-            threading.Thread(target=_kill_proc, args=(proc,), daemon=True).start()
+            if self._video and self._video.rtp_port_range:
+                # A live RTP input may block indefinitely waiting for its next packet.
+                proc.kill()
+                await asyncio.to_thread(proc.wait)
+            else:
+                threading.Thread(target=_kill_proc, args=(proc,), daemon=True).start()
         for task_attr in ("_tx_task", "_sig_out_task", "_sig_in_task", "_video_task"):
             task = getattr(self, task_attr)
             if task is not None:

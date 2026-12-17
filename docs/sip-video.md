@@ -35,6 +35,7 @@ Omit `video.source` or set it to `external` for the original camera behavior. Th
 | Audio only, disabled video, inactive or receive-only video | Request a Telegram voice call. Keep usable audio. |
 | Unsupported video or receiver setup failure | Decline the video section with port zero if present. Continue with compatible audio. |
 | Video stops after answer | Keep audio connected. Log the video failure and release the receiver on teardown. |
+| Re-INVITE or UPDATE with SDP during the call | Answer with the video section disabled (port zero). The sender stops video and the call continues with audio only. |
 
 After five seconds without a decoded frame, the gateway logs a warning once. It logs recovery when frames resume. It keeps the audio call active without starting another Telegram call or switching to an external camera.
 
@@ -43,5 +44,7 @@ After five seconds without a decoded frame, the gateway logs a warning once. It 
 1. Check SIP registration with `docker compose logs --tail 50 gateway`. For a fixed Telegram recipient, use a short SIP destination such as `1002`. Longer numeric destinations, phone numbers and usernames can override the default route.
 2. Call from a trusted SIP endpoint with H.264 and PCMA. Answer in Telegram and check moving video and speech in both directions.
 3. Hang up, repeat with audio only, then make another video call to check port reuse.
+
+Only the initial offer is handled. If video stops partway through a call, check whether the PBX sent a re-INVITE, for example for session timers or a direct-media change. Disable those for the gateway's SIP peer to keep video for the whole call.
 
 If a compatible offer produces a voice call, check that a UDP pair is available and the container can inspect FFmpeg sockets through Linux `/proc`. If Telegram receives no frames, verify the advertised IPv4 address and port and the media path from the SIP sender.

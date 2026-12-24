@@ -24,6 +24,7 @@ from typing import Optional
 import pjsua2 as pj  # type: ignore[import-not-found]
 
 from .audio_bridge import JitterBuffer
+from .camera import SharedCamera
 from .config import ANSWER_TIMEOUT_S, Config
 from .sip_agent import BridgeAudioPort, IncomingCall, SipAgent, SipCall
 from .telegram_media import TelegramMedia
@@ -72,6 +73,7 @@ class CallSession:
         self._sip = gateway._sip
         self._tg_sig = gateway._tg_sig
         self._log = _CallLog(log, {"n": number})
+        self._name = f"call {number}"
         self._state = State.NEW
         self._setup: Optional[asyncio.Task] = None
         self.active_uid: Optional[int] = None    # TG user id at the other end
@@ -153,6 +155,7 @@ class CallSession:
                 self._playback, self._loop,
                 sample_rate=self._cfg.bridge.tg_sample_rate,
                 video=video, receiver=call.receiver,
+                camera=self._gw.camera, name=self._name,
             )
             call.receiver = None  # TelegramMedia now owns teardown
             self._tg_media.set_state_callback(self._on_tg_conn_state_threadsafe)
@@ -273,6 +276,7 @@ class CallSession:
             self._tg_media = TelegramMedia(
                 self._playback, self._loop,
                 sample_rate=self._cfg.bridge.tg_sample_rate, video=self._cfg.video,
+                camera=self._gw.camera, name=self._name,
             )
             self._tg_media.set_state_callback(self._on_tg_conn_state_threadsafe)
             self._tg_media.set_signaling_sender(self._tg_call.send_signaling_out)
@@ -444,6 +448,7 @@ class Gateway:
         # A session counts until its teardown is complete. Only touched on the
         # loop, and never across an await, so no lock is needed.
         self._sessions: set[CallSession] = set()
+        self.camera: Optional[SharedCamera] = None  # one stream for all calls
         self._numbers = itertools.count(1)
 
         self._sip = SipAgent(cfg.sip, on_incoming_call=self._on_incoming_sip_threadsafe,
@@ -453,6 +458,7 @@ class Gateway:
 
     async def run(self) -> None:
         self._loop = asyncio.get_running_loop()
+        self.camera = SharedCamera(self._cfg.video, self._loop)
         self._sip.start()
         await self._tg_sig.start()
         log.info("gateway up (SIP↔TG); SIP→TG fallback uid=%s, TG→SIP routes=%d, max calls=%d",

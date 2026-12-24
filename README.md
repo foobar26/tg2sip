@@ -168,7 +168,7 @@ VIDEO_SOURCE_USER=admin
 VIDEO_SOURCE_PASS=secret
 ```
 
-Credentials are URL-encoded into the stream URL for ffmpeg (Basic/Digest) and redacted from logs. Encode resolution/fps come from the `video:` block in `config/config.yaml` (defaults 640×480 @ 15 fps). The gateway runs `ffmpeg` itself (a static build with RTSP, baked into the image) to decode the source to raw `yuv420p`, then pushes frames into ntgcalls as **EXTERNAL** camera frames (paced, strictly-increasing timestamps). For RTSP cameras add `VIDEO_INPUT_ARGS=-rtsp_transport tcp`. Leave `VIDEO_SOURCE_URL` blank for audio-only calls.
+Credentials are URL-encoded into the stream URL for ffmpeg (Basic/Digest) and redacted from logs. Encode resolution/fps come from the `video:` block in `config/config.yaml` (defaults 640×480 @ 15 fps). The gateway runs `ffmpeg` itself (a static build with RTSP, baked into the image) to decode the source to raw `yuv420p`, then pushes frames into ntgcalls as **EXTERNAL** camera frames (paced, strictly-increasing timestamps). For RTSP cameras add `VIDEO_INPUT_ARGS=-rtsp_transport tcp`. Parallel calls share one camera stream, since many door stations serve only one viewer. Leave `VIDEO_SOURCE_URL` blank for audio-only calls.
 
 Notes:
 - **One-way out.** Incoming video *from* the Telegram user is ignored.
@@ -323,7 +323,7 @@ Then tail it with `tail -f /var/log/tg2sip/gateway.log`. Test rotation with `sud
 
 - **NAT / firewalls.** Telegram voice uses UDP; if running behind NAT, the relay (`phoneConnection`) typically traverses it, but you may need to publish UDP ports in `docker-compose.yml` for direct P2P. SIP equally needs RTP UDP reachability — use a STUN server or your provider's recommended ports.
 - **Codec.** SIP leg defaults to PCMA/PCMU (8 kHz). Telegram leg uses Opus 48 kHz. The bridge resamples; expect ~20–40 ms added latency.
-- **Concurrency.** `behaviour.max_calls` in `config/config.yaml` sets how many calls run at once, in both directions together (default 1, max 16). Further SIP INVITEs are rejected with `486 Busy Here`. One Telegram account can place several calls in parallel, so `Dial(SIP/tg2sip/+49…&SIP/tg2sip/+49…)` can ring several Telegram users at once: set `max_calls` to at least the number of phones in the group. Each Telegram user can only be in one of the gateway's calls at a time. Every answered video call runs its own software encoder, so watch the CPU.
+- **Concurrency.** `behaviour.max_calls` in `config/config.yaml` sets how many calls run at once, in both directions together (default 1, max 16). Further SIP INVITEs are rejected with `486 Busy Here`. One Telegram account can place several calls in parallel, so `Dial(SIP/tg2sip/+49…&SIP/tg2sip/+49…)` can ring several Telegram users at once: set `max_calls` to at least the number of phones in the group. Each Telegram user can only be in one of the gateway's calls at a time. Every answered video call runs its own software encoder, so watch the CPU. To let everyone who answers a doorbell talk together, and to join by calling back, see [Doorbell conference with Asterisk](docs/asterisk-door-conference.md).
 - **Auto-reconnect.** The SIP registration is kept alive by PJSUA2; the Telegram session reconnects via Pyrogram. The Docker container's `restart: unless-stopped` handles process-level crashes.
 - **Logs.** JSON to stdout (captured by Docker) and, when `LOG_FILE` is set, to a file — see [Logging to /var/log with rotation](#logging-to-varlog-with-rotation). Set `LOG_LEVEL=DEBUG` in `.env` to see PJSUA2 + Pyrogram (and ntgcalls/WebRTC) internals.
 
@@ -342,6 +342,7 @@ tg2sip/
     ├── config.py            # config loader
     ├── sip_agent.py         # PJSUA2 wrapper
     ├── telegram_signaling.py# Pyrogram raw API for call setup
+    ├── camera.py            # External camera (ffmpeg), one stream shared by all calls
     ├── telegram_media.py    # NTgCalls media layer (P2P setup + external-frame audio)
     ├── audio_bridge.py      # thread-safe PCM jitter buffer (TG→SIP)
     ├── auth.py              # one-shot interactive login

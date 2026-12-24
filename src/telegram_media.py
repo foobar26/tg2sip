@@ -26,12 +26,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import shlex
 import subprocess
 import threading
 import time
 from typing import Callable, Optional
-from urllib.parse import quote, urlsplit, urlunsplit
 
 try:
     import ntgcalls  # type: ignore[import-not-found]
@@ -42,6 +40,7 @@ except ImportError as e:  # pragma: no cover
     ) from e
 
 from .audio_bridge import JitterBuffer
+from .camera import SharedCamera, read_frame
 
 log = logging.getLogger(__name__)
 
@@ -62,6 +61,8 @@ class TelegramMedia:
         channels: int = 1,
         video=None,
         receiver=None,
+        camera: Optional[SharedCamera] = None,
+        name: str = "call",
     ):
         self._ntg = ntgcalls.NTgCalls()
         self._playback = playback
@@ -90,8 +91,11 @@ class TelegramMedia:
         self._sig_sender = None
         self._tx_queue: asyncio.Queue = asyncio.Queue(maxsize=200)
         self._tx_task: Optional[asyncio.Task] = None
-        # Outgoing video: we run ffmpeg ourselves and push EXTERNAL frames (the
-        # SHELL source deadlocks against EXTERNAL audio in ntgcalls' A/V sync).
+        # Outgoing video: ffmpeg runs outside ntgcalls and we push EXTERNAL frames
+        # (the SHELL source deadlocks against EXTERNAL audio in ntgcalls' A/V
+        # sync). They come from the shared camera or this call's SIP receiver.
+        self._camera = camera
+        self._name = name
         self._video_proc: Optional[subprocess.Popen] = receiver
         self._video_thread: Optional[threading.Thread] = None
         self._video_queue: asyncio.Queue = asyncio.Queue(maxsize=4)
@@ -287,7 +291,7 @@ class TelegramMedia:
     def _on_connection_change(self, chat_id, net_info) -> None:
         state = getattr(net_info, "state", net_info)
         name = getattr(state, "name", str(state))
-        log.info("ntgcalls connection state=%s", name)
+        log.info("[%s] ntgcalls connection state=%s", self._name, name)
         if self._on_state:
             self._on_state(name)
 
@@ -322,71 +326,37 @@ class TelegramMedia:
     def video_enabled(self) -> bool:
         return bool(self._video and self._video.enabled)
 
-    def _ffmpeg_args(self) -> list:
-        """Argv for the ffmpeg we run ourselves (subprocess, no shell) to decode
-        the source into raw yuv420p frames on stdout."""
-        w, h, fps = self._video.width, self._video.height, self._video.fps
-        if self._video.source_cmd:
-            log.info("video source: custom command (%dx%d@%dfps)", w, h, fps)
-            return ["sh", "-c", self._video.source_cmd]
-        url = _with_basic_auth(
-            self._video.source_url, self._video.source_user, self._video.source_pass
-        )
-        ff_level = "info" if log.isEnabledFor(logging.DEBUG) else "error"
-        args = ["ffmpeg", "-nostdin", "-v", ff_level]
-        if url.startswith(("http://", "https://")):
-            args += ["-reconnect", "1", "-reconnect_at_eof", "1",
-                     "-reconnect_streamed", "1", "-reconnect_delay_max", "2"]
-        if self._video.input_args:
-            args += shlex.split(self._video.input_args)
-        args += ["-i", url, "-f", "rawvideo", "-r", str(fps),
-                 "-pix_fmt", "yuv420p", "-vf", f"scale={w}:{h}", "pipe:1"]
-        log.info("video source: ffmpeg %dx%d@%dfps from %s", w, h, fps, _redact_url(url))
-        return args
-
     def start_video_feeder(self) -> None:
-        """Spawn ffmpeg and push its raw frames to ntgcalls as EXTERNAL camera
-        frames. Call once connected."""
+        """Start pushing raw frames to ntgcalls as EXTERNAL camera frames. Call
+        once connected."""
         if not self.video_enabled or self._video_task is not None:
             return
-        try:
-            if self._video_proc is None:
-                self._video_proc = subprocess.Popen(
-                    self._ffmpeg_args(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                )
-        except Exception as e:  # noqa: BLE001
-            log.warning("could not start video ffmpeg: %s", e)
+        if self._video_proc is not None:
+            self._video_thread = threading.Thread(target=self._video_reader, daemon=True)
+            self._video_thread.start()
+        elif self._camera is not None:
+            self._camera.subscribe(self._enqueue_video, self._name)
+        else:
             return
-        self._video_thread = threading.Thread(target=self._video_reader, daemon=True)
-        self._video_thread.start()
         self._video_task = asyncio.create_task(self._video_pump())
 
     def _video_reader(self) -> None:
-        # Thread: read whole yuv420p frames from ffmpeg (blocking read paces us
-        # to ffmpeg's -r fps) and hand each to the loop. A pipe read() can return
-        # a partial frame, so accumulate until a full frame is in hand.
-        frame_size = self._video.width * self._video.height * 3 // 2
-        stdout = self._video_proc.stdout if self._video_proc else None
-        if stdout is None:
+        # Thread: hand each frame of the SIP receiver's ffmpeg to the loop.
+        proc = self._video_proc
+        if proc is None or proc.stdout is None:
             return
+        size = self._video.width * self._video.height * 3 // 2
         read = 0
         try:
-            while True:
-                buf = bytearray()
-                while len(buf) < frame_size:
-                    chunk = stdout.read(frame_size - len(buf))
-                    if not chunk:
-                        if self._video_proc is None:
-                            return  # normal teardown
-                        rc = self._video_proc.poll()
-                        log.warning("video: ffmpeg output ended after %d frames (exit=%s)",
-                                    read, rc)
-                        return  # ffmpeg exited / EOF
-                    buf.extend(chunk)
+            while (frame := read_frame(proc.stdout, size)) is not None:
                 read += 1
-                self._loop.call_soon_threadsafe(self._enqueue_video, bytes(buf))
+                self._loop.call_soon_threadsafe(self._enqueue_video, frame)
         except Exception as e:  # noqa: BLE001
-            log.warning("video reader error after %d frames: %s", read, e)
+            log.warning("[%s] video reader error after %d frames: %s", self._name, read, e)
+            return
+        if self._video_proc is not None:  # else: normal teardown
+            log.warning("[%s] video: ffmpeg output ended after %d frames (exit=%s)",
+                        self._name, read, proc.poll())
 
     def _enqueue_video(self, frame: bytes) -> None:
         try:
@@ -414,9 +384,9 @@ class TelegramMedia:
                     async with asyncio.timeout(5):
                         frame = await self._video_queue.get()
                 except TimeoutError:
-                    log.warning("SIP video: no decoded frames for five seconds")
+                    log.warning("[%s] SIP video: no decoded frames for five seconds", self._name)
                     frame = await self._video_queue.get()
-                    log.info("SIP video: decoded frames resumed")
+                    log.info("[%s] SIP video: decoded frames resumed", self._name)
             else:
                 frame = await self._video_queue.get()
             if frame is None or self._user_id is None:
@@ -440,7 +410,7 @@ class TelegramMedia:
                 )
                 sent += 1
                 if sent == 1:
-                    log.debug("video: first frame pushed to ntgcalls (%d bytes)", len(frame))
+                    log.info("[%s] video: first frame sent", self._name)
                 elif sent % 300 == 0:
                     log.debug("video frames pushed=%d", sent)
             except asyncio.CancelledError:
@@ -459,18 +429,14 @@ class TelegramMedia:
         return _media(microphone=self._audio_external())
 
     async def stop(self) -> None:
+        if self._camera is not None:
+            self._camera.unsubscribe(self._enqueue_video)
         proc = self._video_proc
         self._video_proc = None  # reader thread (daemon) exits on EOF
         if proc is not None:
-            # Force ffmpeg down and reap it off-thread (don't block the loop). A
-            # stuck ffmpeg that ignores SIGTERM would keep the camera's RTSP
-            # session open, so the next call's ffmpeg can't connect (exit 187).
-            if self._video and self._video.rtp_port_range:
-                # A live RTP input may block indefinitely waiting for its next packet.
-                proc.kill()
-                await asyncio.to_thread(proc.wait)
-            else:
-                threading.Thread(target=_kill_proc, args=(proc,), daemon=True).start()
+            # A live RTP input may block indefinitely waiting for its next packet.
+            proc.kill()
+            await asyncio.to_thread(proc.wait)
         for task_attr in ("_tx_task", "_sig_out_task", "_sig_in_task", "_video_task"):
             task = getattr(self, task_attr)
             if task is not None:
@@ -488,49 +454,6 @@ class TelegramMedia:
             log.warning("ntgcalls stop failed: %s", e)
         finally:
             self._user_id = None
-
-
-def _kill_proc(proc) -> None:
-    """Terminate then (if needed) kill an ffmpeg subprocess and reap it. Run in a
-    daemon thread so the blocking waits don't stall the event loop."""
-    try:
-        proc.terminate()
-        proc.wait(timeout=3)
-    except subprocess.TimeoutExpired:
-        try:
-            proc.kill()
-            proc.wait(timeout=3)
-        except Exception:  # noqa: BLE001
-            pass
-    except Exception:  # noqa: BLE001
-        pass
-
-
-def _with_basic_auth(url: str, user: str, password: str) -> str:
-    """Embed URL-encoded credentials in the URL's userinfo (ffmpeg uses these
-    for HTTP/RTSP Basic/Digest auth). No-op when no user is set or the scheme
-    has no host (e.g. a local file path)."""
-    if not user:
-        return url
-    parts = urlsplit(url)
-    if not parts.netloc:
-        return url
-    host = parts.netloc.rsplit("@", 1)[-1]  # drop any existing userinfo
-    userinfo = quote(user, safe="")
-    if password:
-        userinfo += ":" + quote(password, safe="")
-    return urlunsplit((parts.scheme, f"{userinfo}@{host}",
-                       parts.path, parts.query, parts.fragment))
-
-
-def _redact_url(url: str) -> str:
-    """Hide any userinfo (credentials) before logging a URL."""
-    parts = urlsplit(url)
-    if "@" in parts.netloc:
-        host = parts.netloc.rsplit("@", 1)[-1]
-        return urlunsplit((parts.scheme, f"***@{host}",
-                           parts.path, parts.query, parts.fragment))
-    return url
 
 
 def _build_servers(connections) -> list:

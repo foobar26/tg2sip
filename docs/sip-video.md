@@ -1,6 +1,6 @@
 # SIP video for incoming calls
 
-The gateway forwards incoming H.264 video to Telegram and bridges audio in both directions. A SIP intercom can supply video directly without a separate camera URL. The gateway handles one call at a time.
+The gateway forwards incoming H.264 video to Telegram and bridges audio in both directions. A SIP intercom can supply video directly without a separate camera URL. The gateway handles one call at a time unless `behaviour.max_calls` is raised.
 
 ## Configuration
 

@@ -265,8 +265,9 @@ class SipAgent:
     """Owns the PJSUA2 endpoint. Single instance per process."""
 
     def __init__(self, cfg: SipConfig, on_incoming_call: Callable[[IncomingCall, SipCall], None],
-                 video: Optional[VideoConfig] = None):
+                 video: Optional[VideoConfig] = None, max_calls: int = 1):
         self._video = video
+        self._max_calls = max_calls
         self._cfg = cfg
         self._on_incoming = on_incoming_call
         self._ep = _Endpoint()
@@ -278,6 +279,8 @@ class SipAgent:
 
         ep_cfg = pj.EpConfig()
         ep_cfg.uaConfig.userAgent = "tg2sip/0.1"
+        # Spare slots for calls being rejected as busy or still hanging up.
+        ep_cfg.uaConfig.maxCalls = self._max_calls + 4
         ep_cfg.logConfig.level = 3
         ep_cfg.medConfig.clockRate = 48000
         ep_cfg.medConfig.sndClockRate = 0  # no sound device

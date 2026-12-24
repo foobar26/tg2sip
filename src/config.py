@@ -9,6 +9,8 @@ from dotenv import load_dotenv
 
 # Telegram callee has this long to pick up before we give up on the call.
 ANSWER_TIMEOUT_S = 60.0
+# PJSIP is built for 32 calls; stay well below that.
+MAX_CALLS_LIMIT = 16
 # The SIP video receiver starts before we begin waiting for Telegram to answer.
 SIP_VIDEO_TIMEOUT_S = ANSWER_TIMEOUT_S + 10
 
@@ -54,6 +56,7 @@ class BehaviourConfig:
     reject_if_busy: bool
     hangup_on_tg_decline: bool
     caller_id_in_tg_message: bool
+    max_calls: int      # calls handled at once, both directions together
 
 
 @dataclass(frozen=True)
@@ -139,10 +142,14 @@ def load() -> Config:
     )
 
     bh_raw = raw["behaviour"]
+    max_calls = bh_raw.get("max_calls", 1)
+    if type(max_calls) is not int or not 1 <= max_calls <= MAX_CALLS_LIMIT:
+        raise ValueError(f"behaviour.max_calls must be 1-{MAX_CALLS_LIMIT}, got {max_calls!r}")
     behaviour = BehaviourConfig(
         reject_if_busy=bool(bh_raw["reject_if_busy"]),
         hangup_on_tg_decline=bool(bh_raw["hangup_on_tg_decline"]),
         caller_id_in_tg_message=bool(bh_raw["caller_id_in_tg_message"]),
+        max_calls=max_calls,
     )
 
     vid_raw = raw.get("video") or {}

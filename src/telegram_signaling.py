@@ -73,8 +73,212 @@ def _protocol_tl(protocol: dict) -> types.PhoneCallProtocol:
     )
 
 
+class TgCall:
+    """Signaling state of one Telegram call. Created by
+    :meth:`TelegramSignaling.new_call` / :meth:`TelegramSignaling.adopt_incoming`."""
+
+    def __init__(self, sig: "TelegramSignaling", on_signaling_in, on_remote_hangup):
+        self._sig = sig
+        self._on_signaling_in = on_signaling_in      # async cb(data: bytes)
+        self._on_remote_hangup = on_remote_hangup    # async cb()
+        self._call_id: Optional[int] = None
+        self._access_hash: Optional[int] = None
+        self._accepted: Optional[asyncio.Future] = None    # -> g_b bytes (outgoing)
+        self._established: Optional[asyncio.Future] = None  # -> PhoneCall (incoming)
+        self._discarded: Optional[asyncio.Future] = None    # -> reason name
+        self._sig_out_logged = False
+        self._sig_in_logged = False
+        self._ringing_logged = False
+
+    def _forget(self) -> None:
+        """Stop receiving updates for this call."""
+        self._sig._calls.pop(self._call_id, None)
+        self._call_id = None
+        self._access_hash = None
+
+    async def send_signaling_out(self, user_id: int, data: bytes) -> None:
+        """Forward ntgcalls' outgoing ICE/handshake blob to the peer."""
+        if self._call_id is None:
+            return
+        try:
+            await self._sig._client.invoke(
+                functions.phone.SendSignalingData(
+                    peer=types.InputPhoneCall(id=self._call_id, access_hash=self._access_hash),
+                    data=data,
+                )
+            )
+            if not self._sig_out_logged:
+                self._sig_out_logged = True
+                log.debug("phone.sendSignalingData OK (first, %d bytes)", len(data))
+        except Exception as e:  # noqa: BLE001
+            log.warning("sendSignalingData failed: %s", e)
+
+    async def request_call(self, input_user: "types.InputUser", g_a_hash: bytes,
+                           protocol, video: bool = False) -> None:
+        """Send phone.requestCall to an already-resolved peer. Arms the
+        accepted/discarded futures."""
+        if self._call_id is not None:
+            raise RuntimeError("this call was already requested")
+
+        loop = asyncio.get_running_loop()
+        self._accepted = loop.create_future()
+        self._discarded = loop.create_future()
+
+        request = functions.phone.RequestCall(
+            user_id=input_user,
+            random_id=random.randint(0, 0x7FFFFFFF - 1),
+            g_a_hash=g_a_hash,
+            protocol=_protocol_tl(protocol),
+            video=video,
+        )
+
+        sig = self._sig
+        # From here until the reply arrives, updates for unknown call IDs are
+        # kept: they can beat the RPC result that tells us which ID is ours.
+        sig._requests_in_flight += 1
+        pending = asyncio.create_task(sig._client.invoke(request))
+        try:
+            result = await asyncio.shield(pending)
+            early = sig._register(self, result.phone_call.id, result.phone_call.access_hash)
+        except asyncio.CancelledError:
+            # The peer may already be ringing. The call never gets registered,
+            # so just discard it once its ID is known.
+            cleanup = asyncio.create_task(sig._discard_pending(pending))
+            sig._late_discards.add(cleanup)
+            cleanup.add_done_callback(sig._late_discards.discard)
+            await asyncio.wait({cleanup}, timeout=_CANCEL_GRACE_S)
+            raise
+        finally:
+            sig._requests_in_flight -= 1
+            if not sig._requests_in_flight:
+                sig._early_updates.clear()
+        log.info("phone.requestCall sent id=%s", self._call_id)
+        for update in early:
+            await self._handle_update(update)
+
+    async def wait_accepted(self, timeout: float) -> bytes:
+        """Block until the callee accepts (returns g_b) or the call is discarded."""
+        assert self._accepted is not None and self._discarded is not None
+        done, _ = await asyncio.wait(
+            {self._accepted, self._discarded},
+            timeout=timeout,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if not done:
+            raise CallDiscardedError("timeout waiting for answer")
+        fut = done.pop()
+        if fut is self._discarded:
+            raise CallDiscardedError(self._discarded.result())
+        return self._accepted.result()
+
+    async def confirm_call(self, g_a: bytes, key_fingerprint: int, protocol):
+        """Send phone.confirmCall. Returns (connections, library_versions, p2p_allowed)."""
+        if self._call_id is None:
+            raise RuntimeError("no active call to confirm")
+        confirmed = await self._sig._client.invoke(
+            functions.phone.ConfirmCall(
+                peer=types.InputPhoneCall(id=self._call_id, access_hash=self._access_hash),
+                g_a=g_a,
+                key_fingerprint=key_fingerprint,
+                protocol=_protocol_tl(protocol),
+            )
+        )
+        pc = confirmed.phone_call
+        log.info("phone.confirmCall ok, fingerprint=%x", key_fingerprint & 0xFFFFFFFFFFFFFFFF)
+        return pc.connections, pc.protocol.library_versions, pc.p2p_allowed
+
+    # ---- incoming call (TG→SIP): we are the callee ------------------------
+
+    async def received_call(self) -> None:
+        """Tell Telegram we're ringing (caller's UI shows 'ringing', and it keeps
+        the call alive while the SIP side is dialed)."""
+        if self._call_id is None:
+            return
+        try:
+            await self._sig._client.invoke(functions.phone.ReceivedCall(
+                peer=types.InputPhoneCall(id=self._call_id, access_hash=self._access_hash),
+            ))
+        except Exception as e:  # noqa: BLE001
+            log.debug("receivedCall failed: %s", e)
+
+    async def accept_call(self, g_b: bytes, protocol) -> None:
+        """Send phone.acceptCall with our g_b. Arms the established waiter (the
+        caller then confirms, arriving as an updatePhoneCall(phoneCall))."""
+        if self._call_id is None:
+            raise RuntimeError("no incoming call to accept")
+        loop = asyncio.get_running_loop()
+        self._established = loop.create_future()
+        await self._sig._client.invoke(functions.phone.AcceptCall(
+            peer=types.InputPhoneCall(id=self._call_id, access_hash=self._access_hash),
+            g_b=g_b,
+            protocol=_protocol_tl(protocol),
+        ))
+        log.info("phone.acceptCall sent for %s", self._call_id)
+
+    async def wait_established(self, timeout: float):
+        """Block until the caller confirms (returns the established PhoneCall:
+        g_a_or_b, key_fingerprint, connections, protocol, p2p_allowed) or the
+        call is discarded."""
+        assert self._established is not None and self._discarded is not None
+        done, _ = await asyncio.wait(
+            {self._established, self._discarded},
+            timeout=timeout, return_when=asyncio.FIRST_COMPLETED,
+        )
+        if not done:
+            raise CallDiscardedError("timeout waiting for caller to confirm")
+        fut = done.pop()
+        if fut is self._discarded:
+            raise CallDiscardedError(self._discarded.result())
+        return self._established.result()
+
+    async def discard(self) -> None:
+        if self._call_id is None:
+            return
+        call_id, access_hash = self._call_id, self._access_hash
+        self._forget()
+        self._accepted = self._established = self._discarded = None
+        await self._sig._discard_by_id(call_id, access_hash)
+
+    async def _handle_update(self, update) -> None:
+        """Process an update that belongs to this call."""
+        if self._call_id is None:
+            return
+        if isinstance(update, types.UpdatePhoneCallSignalingData):
+            if not self._sig_in_logged:
+                self._sig_in_logged = True
+                log.debug("recv updatePhoneCallSignalingData (first, %d bytes)", len(update.data))
+            await self._on_signaling_in(update.data)
+            return
+        pc = update.phone_call
+        if isinstance(pc, types.PhoneCallWaiting):
+            # receive_date is set once a device of the callee got the call.
+            if getattr(pc, "receive_date", None) and not self._ringing_logged:
+                self._ringing_logged = True
+                log.info("TG call %s is ringing at the callee", self._call_id)
+        elif isinstance(pc, types.PhoneCallAccepted):
+            if self._accepted and not self._accepted.done():
+                self._accepted.set_result(pc.g_b)
+        elif isinstance(pc, types.PhoneCall):
+            # Established: the caller confirmed our acceptCall (incoming/TG→SIP).
+            if self._established is not None and not self._established.done():
+                self._established.set_result(pc)
+        elif isinstance(pc, types.PhoneCallDiscarded):
+            reason = type(pc.reason).__name__ if pc.reason else "unknown"
+            # If a setup waiter (wait_accepted / wait_established) is pending, let
+            # it surface the discard; otherwise the call was live → it's a hangup.
+            pending = ((self._accepted is not None and not self._accepted.done())
+                       or (self._established is not None and not self._established.done()))
+            if pending and self._discarded is not None and not self._discarded.done():
+                self._discarded.set_result(reason)
+            else:
+                log.info("remote discarded call %s (%s)", self._call_id, reason)
+                self._forget()
+                await self._on_remote_hangup()
+
+
 class TelegramSignaling:
-    """One signaling session. Wraps a Pyrogram Client and tracks one active call."""
+    """One signaling session. Wraps a Pyrogram Client and routes call updates
+    to the :class:`TgCall` they belong to."""
 
     def __init__(self, cfg: TelegramConfig):
         self._cfg = cfg
@@ -85,18 +289,11 @@ class TelegramSignaling:
             workdir=str(cfg.session_dir),
             no_updates=False,
         )
-        self._call_id: Optional[int] = None
-        self._access_hash: Optional[int] = None
-        self._request_done: Optional[asyncio.Event] = None
+        self._calls: dict[int, TgCall] = {}
+        self._requests_in_flight = 0
+        self._early_updates: dict[int, list] = {}  # call id → updates before its RPC reply
         self._late_discards: set[asyncio.Task] = set()
-        self._accepted: Optional[asyncio.Future] = None    # -> g_b bytes (outgoing)
-        self._established: Optional[asyncio.Future] = None  # -> PhoneCall (incoming)
-        self._discarded: Optional[asyncio.Future] = None    # -> reason name
-        self._on_remote_hangup = None
-        self._on_signaling_in = None
         self._on_incoming_call = None
-        self._sig_out_logged = False
-        self._sig_in_logged = False
         self._peer_cache: dict[str, types.InputUser] = {}
 
     async def start(self) -> None:
@@ -113,33 +310,29 @@ class TelegramSignaling:
             await asyncio.gather(*pending, return_exceptions=True)
         await self._client.stop()
 
-    def set_remote_hangup_callback(self, cb) -> None:
-        self._on_remote_hangup = cb
-
-    def set_signaling_in_callback(self, cb) -> None:
-        """cb(data: bytes) — async; fed incoming updatePhoneCallSignalingData."""
-        self._on_signaling_in = cb
-
     def set_incoming_call_callback(self, cb) -> None:
         """cb(IncomingTgCall) — async; fired when someone calls us (TG→SIP)."""
         self._on_incoming_call = cb
 
-    async def send_signaling_out(self, user_id: int, data: bytes) -> None:
-        """Forward ntgcalls' outgoing ICE/handshake blob to the peer."""
-        if self._call_id is None:
-            return
-        try:
-            await self._client.invoke(
-                functions.phone.SendSignalingData(
-                    peer=types.InputPhoneCall(id=self._call_id, access_hash=self._access_hash),
-                    data=data,
-                )
-            )
-            if not self._sig_out_logged:
-                self._sig_out_logged = True
-                log.debug("phone.sendSignalingData OK (first, %d bytes)", len(data))
-        except Exception as e:  # noqa: BLE001
-            log.warning("sendSignalingData failed: %s", e)
+    def new_call(self, on_signaling_in, on_remote_hangup) -> TgCall:
+        """An outgoing call; place it with :meth:`TgCall.request_call`."""
+        return TgCall(self, on_signaling_in, on_remote_hangup)
+
+    def adopt_incoming(self, incoming: IncomingTgCall, on_signaling_in,
+                       on_remote_hangup) -> TgCall:
+        """Track an inbound call and arm its discard waiter. Call this once the
+        gateway commits to handling it (before ringing SIP), so a caller cancel
+        during SIP ringing is noticed."""
+        call = TgCall(self, on_signaling_in, on_remote_hangup)
+        call._discarded = asyncio.get_running_loop().create_future()
+        self._register(call, incoming.call_id, incoming.access_hash)
+        return call
+
+    def _register(self, call: TgCall, call_id: int, access_hash: int) -> list:
+        """Route updates for call_id to call; returns those that came early."""
+        call._call_id, call._access_hash = call_id, access_hash
+        self._calls[call_id] = call
+        return self._early_updates.pop(call_id, [])
 
     async def send_text(self, user_id: int, text: str) -> None:
         try:
@@ -227,46 +420,6 @@ class TelegramSignaling:
             return iu
         raise RuntimeError(f"phone {phone} is not a Telegram user")
 
-    async def request_call(self, input_user: "types.InputUser", g_a_hash: bytes,
-                           protocol, video: bool = False) -> None:
-        """Send phone.requestCall to an already-resolved peer. Arms the
-        accepted/discarded futures."""
-        if self._call_id is not None:
-            raise RuntimeError("another call is already active")
-
-        loop = asyncio.get_running_loop()
-        self._accepted = loop.create_future()
-        self._discarded = loop.create_future()
-        self._sig_out_logged = False
-        self._sig_in_logged = False
-
-        request = functions.phone.RequestCall(
-            user_id=input_user,
-            random_id=random.randint(0, 0x7FFFFFFF - 1),
-            g_a_hash=g_a_hash,
-            protocol=_protocol_tl(protocol),
-            video=video,
-        )
-
-        self._request_done = asyncio.Event()
-        pending = asyncio.create_task(self._client.invoke(request))
-        try:
-            result = await asyncio.shield(pending)
-            self._call_id = result.phone_call.id
-            self._access_hash = result.phone_call.access_hash
-        except asyncio.CancelledError:
-            # The peer may already be ringing. Never publish a cancelled
-            # request's ID to the session, even if a later call has started.
-            cleanup = asyncio.create_task(self._discard_pending(pending))
-            self._late_discards.add(cleanup)
-            cleanup.add_done_callback(self._late_discards.discard)
-            await asyncio.wait({cleanup}, timeout=_CANCEL_GRACE_S)
-            raise
-        finally:
-            self._request_done.set()
-            self._request_done = None
-        log.info("phone.requestCall sent id=%s", self._call_id)
-
     async def _discard_pending(self, pending: asyncio.Task) -> None:
         try:
             result = await pending
@@ -274,94 +427,6 @@ class TelegramSignaling:
             log.warning("cancelled requestCall has no result: %s", type(exc).__name__)
             return
         await self._discard_by_id(result.phone_call.id, result.phone_call.access_hash)
-
-    async def wait_accepted(self, timeout: float) -> bytes:
-        """Block until the callee accepts (returns g_b) or the call is discarded."""
-        assert self._accepted is not None and self._discarded is not None
-        done, _ = await asyncio.wait(
-            {self._accepted, self._discarded},
-            timeout=timeout,
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-        if not done:
-            raise CallDiscardedError("timeout waiting for answer")
-        fut = done.pop()
-        if fut is self._discarded:
-            raise CallDiscardedError(self._discarded.result())
-        return self._accepted.result()
-
-    async def confirm_call(self, g_a: bytes, key_fingerprint: int, protocol):
-        """Send phone.confirmCall. Returns (connections, library_versions, p2p_allowed)."""
-        if self._call_id is None:
-            raise RuntimeError("no active call to confirm")
-        confirmed = await self._client.invoke(
-            functions.phone.ConfirmCall(
-                peer=types.InputPhoneCall(id=self._call_id, access_hash=self._access_hash),
-                g_a=g_a,
-                key_fingerprint=key_fingerprint,
-                protocol=_protocol_tl(protocol),
-            )
-        )
-        pc = confirmed.phone_call
-        log.info("phone.confirmCall ok, fingerprint=%x", key_fingerprint & 0xFFFFFFFFFFFFFFFF)
-        return pc.connections, pc.protocol.library_versions, pc.p2p_allowed
-
-    # ---- incoming call (TG→SIP): we are the callee ------------------------
-
-    def bind_incoming(self, call: "IncomingTgCall") -> None:
-        """Adopt an inbound call as the active one and arm the discard waiter.
-        Call this once the gateway commits to handling it (before ringing SIP),
-        so a caller cancel during SIP ringing is noticed."""
-        loop = asyncio.get_event_loop()
-        self._call_id = call.call_id
-        self._access_hash = call.access_hash
-        self._accepted = None
-        self._established = None
-        self._discarded = loop.create_future()
-        self._sig_out_logged = False
-        self._sig_in_logged = False
-
-    async def received_call(self) -> None:
-        """Tell Telegram we're ringing (caller's UI shows 'ringing', and it keeps
-        the call alive while the SIP side is dialed)."""
-        if self._call_id is None:
-            return
-        try:
-            await self._client.invoke(functions.phone.ReceivedCall(
-                peer=types.InputPhoneCall(id=self._call_id, access_hash=self._access_hash),
-            ))
-        except Exception as e:  # noqa: BLE001
-            log.debug("receivedCall failed: %s", e)
-
-    async def accept_call(self, g_b: bytes, protocol) -> None:
-        """Send phone.acceptCall with our g_b. Arms the established waiter (the
-        caller then confirms, arriving as an updatePhoneCall(phoneCall))."""
-        if self._call_id is None:
-            raise RuntimeError("no incoming call to accept")
-        loop = asyncio.get_running_loop()
-        self._established = loop.create_future()
-        await self._client.invoke(functions.phone.AcceptCall(
-            peer=types.InputPhoneCall(id=self._call_id, access_hash=self._access_hash),
-            g_b=g_b,
-            protocol=_protocol_tl(protocol),
-        ))
-        log.info("phone.acceptCall sent for %s", self._call_id)
-
-    async def wait_established(self, timeout: float):
-        """Block until the caller confirms (returns the established PhoneCall:
-        g_a_or_b, key_fingerprint, connections, protocol, p2p_allowed) or the
-        call is discarded."""
-        assert self._established is not None and self._discarded is not None
-        done, _ = await asyncio.wait(
-            {self._established, self._discarded},
-            timeout=timeout, return_when=asyncio.FIRST_COMPLETED,
-        )
-        if not done:
-            raise CallDiscardedError("timeout waiting for caller to confirm")
-        fut = done.pop()
-        if fut is self._discarded:
-            raise CallDiscardedError(self._discarded.result())
-        return self._established.result()
 
     async def discard_incoming(self, call: "IncomingTgCall", busy: bool = False) -> None:
         """Decline an inbound call we won't handle (busy / not whitelisted),
@@ -386,15 +451,6 @@ class TelegramSignaling:
             log.debug("username_of(%s) failed: %s", user_id, e)
             return None
 
-    async def discard_call(self) -> None:
-        if self._call_id is None:
-            return
-        call_id, access_hash = self._call_id, self._access_hash
-        self._call_id = None
-        self._access_hash = None
-        self._accepted = self._established = self._discarded = None
-        await self._discard_by_id(call_id, access_hash)
-
     async def _discard_by_id(self, call_id: int, access_hash: int) -> None:
         try:
             await self._client.invoke(
@@ -411,20 +467,11 @@ class TelegramSignaling:
 
     async def _on_update(self, _client, update, _users, _chats) -> None:
         if isinstance(update, types.UpdatePhoneCallSignalingData):
-            if self._call_id is not None and update.phone_call_id == self._call_id:
-                if not self._sig_in_logged:
-                    self._sig_in_logged = True
-                    log.debug("recv updatePhoneCallSignalingData (first, %d bytes)", len(update.data))
-                if self._on_signaling_in:
-                    await self._on_signaling_in(update.data)
+            await self._route_update(update.phone_call_id, update)
             return
         if not isinstance(update, types.UpdatePhoneCall):
             return
         pc = update.phone_call
-        # An update can beat the RPC result. Match it against the returned
-        # ID before waking a waiter, even if the previous call ended recently.
-        if self._request_done and isinstance(pc, (types.PhoneCallAccepted, types.PhoneCallDiscarded)):
-            await self._request_done.wait()
         if isinstance(pc, types.PhoneCallRequested):
             users = _users.values() if hasattr(_users, "values") else (_users or [])
             caller = next((u for u in users if getattr(u, "id", None) == pc.admin_id), None)
@@ -452,27 +499,12 @@ class TelegramSignaling:
                      incoming.caller_id, incoming.call_id, incoming.video)
             if self._on_incoming_call:
                 await self._on_incoming_call(incoming)
-        elif isinstance(pc, types.PhoneCallAccepted):
-            if pc.id == self._call_id and self._accepted and not self._accepted.done():
-                self._accepted.set_result(pc.g_b)
-        elif isinstance(pc, types.PhoneCall):
-            # Established: the caller confirmed our acceptCall (incoming/TG→SIP).
-            if (self._established is not None and not self._established.done()
-                    and self._call_id is not None and pc.id == self._call_id):
-                self._established.set_result(pc)
-        elif isinstance(pc, types.PhoneCallDiscarded):
-            if self._call_id is None or pc.id != self._call_id:
-                return
-            reason = type(pc.reason).__name__ if pc.reason else "unknown"
-            # If a setup waiter (wait_accepted / wait_established) is pending, let
-            # it surface the discard; otherwise the call was live → it's a hangup.
-            pending = ((self._accepted is not None and not self._accepted.done())
-                       or (self._established is not None and not self._established.done()))
-            if pending and self._discarded is not None and not self._discarded.done():
-                self._discarded.set_result(reason)
-            else:
-                log.info("remote discarded active call (%s)", reason)
-                self._call_id = None
-                self._access_hash = None
-                if self._on_remote_hangup:
-                    await self._on_remote_hangup()
+            return
+        await self._route_update(pc.id, update)
+
+    async def _route_update(self, call_id: int, update) -> None:
+        call = self._calls.get(call_id)
+        if call is not None:
+            await call._handle_update(update)
+        elif self._requests_in_flight:
+            self._early_updates.setdefault(call_id, []).append(update)

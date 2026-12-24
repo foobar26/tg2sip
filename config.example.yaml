@@ -44,6 +44,11 @@ behaviour:
   reject_if_busy: true
   hangup_on_tg_decline: true
   caller_id_in_tg_message: true
+  # Calls handled at once, both directions together (1-16). Further calls get a
+  # busy decline. Set it to at least the size of a ring group (Asterisk
+  # Dial(A&B)), as every phone that rings counts as a call. Each answered video
+  # call runs its own software encoder.
+  max_calls: 1
 
 # Optional outgoing video. When VIDEO_SOURCE_URL is set in .env, inbound calls
 # become Telegram *video* calls showing that stream (e.g. an MJPEG camera).

@@ -281,6 +281,13 @@ If registration fails, check:
 - The secret in `.env` matches the one in `pjsip.conf`
 - The container is on host networking (already the default in `docker-compose.yml`)
 
+### Ring groups and doorbell conference
+
+With `behaviour.max_calls` raised to at least the number of Telegram users (see [Operational notes](#operational-notes)), Asterisk can ring several of them at once:
+
+- **First to answer gets the call:** a normal ring group, such as `Dial(SIP/tg2sip/+49…&SIP/tg2sip/+49…)`.
+- **Everyone who answers joins:** an Asterisk conference for a door station. All participants hear each other, each Telegram call shows the door camera, and anyone who rejected or hung up can call the gateway back to rejoin the visitor. The complete dialplan is in **[Doorbell conference with Asterisk](docs/asterisk-door-conference.md)**.
+
 ## Running as a systemd service
 
 A unit file is provided at `deploy/tg2sip.service` (runs `docker compose up -d` / `down`; runs as root since the gateway needs Docker). Install it:
@@ -323,7 +330,7 @@ Then tail it with `tail -f /var/log/tg2sip/gateway.log`. Test rotation with `sud
 
 - **NAT / firewalls.** Telegram voice uses UDP; if running behind NAT, the relay (`phoneConnection`) typically traverses it, but you may need to publish UDP ports in `docker-compose.yml` for direct P2P. SIP equally needs RTP UDP reachability — use a STUN server or your provider's recommended ports.
 - **Codec.** SIP leg defaults to PCMA/PCMU (8 kHz). Telegram leg uses Opus 48 kHz. The bridge resamples; expect ~20–40 ms added latency.
-- **Concurrency.** `behaviour.max_calls` in `config/config.yaml` sets how many calls run at once, in both directions together (default 1, max 16). Further SIP INVITEs are rejected with `486 Busy Here`. One Telegram account can place several calls in parallel, so `Dial(SIP/tg2sip/+49…&SIP/tg2sip/+49…)` can ring several Telegram users at once: set `max_calls` to at least the number of phones in the group. Each Telegram user can only be in one of the gateway's calls at a time. Every answered video call runs its own software encoder, so watch the CPU. To let everyone who answers a doorbell talk together, and to join by calling back, see [Doorbell conference with Asterisk](docs/asterisk-door-conference.md).
+- **Concurrency.** `behaviour.max_calls` in `config/config.yaml` sets how many calls run at once, in both directions together (default 1, max 16). Further SIP INVITEs are rejected with `486 Busy Here`. One Telegram account can place several calls in parallel, so `Dial(SIP/tg2sip/+49…&SIP/tg2sip/+49…)` can ring several Telegram users at once: set `max_calls` to at least the number of phones in the group. Each Telegram user can only be in one of the gateway's calls at a time. Every answered video call runs its own software encoder, so watch the CPU. See also [Ring groups and doorbell conference](#ring-groups-and-doorbell-conference).
 - **Auto-reconnect.** The SIP registration is kept alive by PJSUA2; the Telegram session reconnects via Pyrogram. The Docker container's `restart: unless-stopped` handles process-level crashes.
 - **Logs.** JSON to stdout (captured by Docker) and, when `LOG_FILE` is set, to a file — see [Logging to /var/log with rotation](#logging-to-varlog-with-rotation). Set `LOG_LEVEL=DEBUG` in `.env` to see PJSUA2 + Pyrogram (and ntgcalls/WebRTC) internals.
 
@@ -336,6 +343,9 @@ tg2sip/
 ├── requirements.txt
 ├── config.example.yaml
 ├── .env.example
+├── docs/
+│   ├── asterisk-door-conference.md  # ring several users, talk together, call back
+│   └── sip-video.md                 # H.264 video from incoming SIP calls
 └── src/
     ├── __main__.py          # entry point
     ├── gateway.py           # orchestrator (SIP <-> TG state machine)
